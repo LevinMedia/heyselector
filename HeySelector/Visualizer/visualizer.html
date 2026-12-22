@@ -1,0 +1,602 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>HeySelector Visualizer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; color: #fff;
+    font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; -webkit-user-select: none; }
+  #stage { position: fixed; inset: 0; transition: transform .5s cubic-bezier(.2,.8,.2,1); }
+  canvas { display: block; position: fixed; inset: 0; width: 100%; height: 100%; }
+  #labels { position: fixed; left: 0; right: 0; height: 14px; pointer-events: none; z-index: 1;
+    font-size: 10px; letter-spacing: .08em; color: rgba(255,255,255,.3); }
+  #labels span { position: absolute; transform: translateX(-50%); }
+  #labels .end { top: 16px; font-size: 9px; letter-spacing: .25em; color: rgba(255,255,255,.22); }
+  #labels .end.l { transform: none; } #labels .end.r { transform: translateX(-100%); }
+  #dbg, #err { display: none; }
+</style>
+</head>
+<body>
+<div id="stage">
+<canvas id="c"></canvas>
+<canvas id="gl" style="display:none"></canvas>
+<div id="labels"></div>
+</div>
+<div id="err"></div>
+<div id="dbg"></div>
+<script>
+(() => {
+  // =====================================================================
+  //  Rendering: 2D frequency line. Bass on the left, treble on the right.
+  // =====================================================================
+  const canvas = document.getElementById('c');
+  const g = canvas.getContext('2d');
+  const errEl = document.getElementById('err');
+  const DPR = Math.min(devicePixelRatio || 1, 2);
+  let W = 0, H = 0;
+  function resize() {
+    W = innerWidth; H = innerHeight;
+    canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+    g.setTransform(DPR, 0, 0, DPR, 0, 0);
+    g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+  }
+  resize(); addEventListener('resize', resize);
+  let dragging = false;   // kept for shared UI code
+
+  // Driven by the app: no audio element. The spectrum below is generated and locked to the
+  // song's tempo (BPM from the agent) and its real playback position (synced from the app).
+  let vizPlaying = false, trackBpm = 118, trackEnergy = 0.7, trackDuration = 0;
+  let clockTime = 0, clockAt = 0, lastBeat = -1;
+  function songTime() { return clockTime + (vizPlaying ? (performance.now() - clockAt) / 1000 : 0); }
+
+  // =====================================================================
+  //  Spectrum analysis -> smoothed line points
+  // =====================================================================
+  const NPTS = 180, FMIN = 30, FMAX = 16000;
+  const freqs = new Float32Array(NPTS), level = new Float32Array(NPTS), peak = new Float32Array(NPTS), peakV = new Float32Array(NPTS);
+  for (let i = 0; i < NPTS; i++) freqs[i] = FMIN * Math.pow(FMAX / FMIN, i / (NPTS - 1));
+  let dbBuf = null, top = -20, kick = 0, sinceKick = 10, prevL = 0, oMean = 0, oVar = 0.0004;
+
+  function analyse(dt) {
+    sinceKick += dt;
+    const t = performance.now() / 1000;
+    if (!vizPlaying) {
+      for (let i = 0; i < NPTS; i++) {
+        const x = i / NPTS;
+        const target = 0.04 + 0.03 * Math.sin(x * 9 + t * 1.2) * Math.sin(x * 3 - t * 0.5);
+        level[i] += (target - level[i]) * 0.05;
+      }
+      kick *= Math.exp(-dt * 7);
+      return;
+    }
+    const st = songTime();
+    const beatPos = st * trackBpm / 60, beatIndex = Math.floor(beatPos), sub = beatPos - beatIndex;
+    if (beatIndex > lastBeat) {
+      // A hit on every beat, heavier on the downbeat of each 4/4 bar.
+      if (lastBeat >= 0) { kick = Math.max(kick, (beatIndex % 4 === 0 ? 1 : 0.7) * (0.55 + 0.45 * trackEnergy)); sinceKick = 0; }
+      lastBeat = beatIndex;
+    }
+    const hat = Math.max(0, 1 - Math.abs(sub - 0.5) * 7);          // off-beat shimmer in the highs
+    const fadeIn = Math.min(1, st / 6);
+    const fadeOut = trackDuration > 0 ? Math.max(0, Math.min(1, (trackDuration - st) / 8)) : 1;
+    const intensity = (0.45 + 0.55 * trackEnergy) * (0.35 + 0.65 * fadeIn * fadeOut);
+    const groove = t * trackBpm / 120;                               // texture drifts at the song's pace
+    for (let i = 0; i < NPTS; i++) {
+      const x = i / (NPTS - 1);
+      const env = 0.5 * Math.pow(1 - x, 1.3) + 0.28 * Math.exp(-Math.pow((x - 0.42) / 0.17, 2)) + 0.1;
+      const wobble = 0.5 + 0.5 * Math.sin(x * 11 + groove * 2.3) * Math.sin(x * 4.7 - groove * 1.1) + 0.18 * Math.sin(x * 31 + groove * 5.3);
+      let v = intensity * env * (0.5 + 0.5 * wobble) + kick * 0.4 * (1 - x) * (1 - x) + hat * 0.16 * trackEnergy * x * x;
+      v = Math.pow(Math.max(0, Math.min(1, v)), 1.2);
+      level[i] = v > level[i] ? v : level[i] + (v - level[i]) * 0.3;
+    }
+    kick *= Math.exp(-dt * 9);
+  }
+
+  // =====================================================================
+  //  Draw: particles riding the spectrum curve
+  // =====================================================================
+  const LABELS = [[60, '60'], [250, '250'], [1000, '1k'], [4000, '4k'], [12000, '12k']];
+  const MOBILE = Math.min(innerWidth, innerHeight) < 700;
+  const NP = MOBILE ? 1000 : 1700;
+  const pX = new Float32Array(NP), pY = new Float32Array(NP), pOff = new Float32Array(NP),
+        pS = new Float32Array(NP), pA = new Float32Array(NP), pPh = new Float32Array(NP);
+  function gauss() { let u = 0, v = 0; while (!u) u = Math.random(); v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
+  for (let i = 0; i < NP; i++) {
+    pX[i] = (i + Math.random()) / NP;                         // evenly spread along the line
+    const halo = Math.random() < 0.28;                          // ~28% float loosely around the core line
+    pOff[i] = gauss() * (halo ? 1.0 : 0.22);
+    pS[i] = halo ? 0.8 + Math.random() * 1.4 : 1.2 + Math.random() * 1.8;
+    pA[i] = halo ? 0.25 + Math.random() * 0.3 : 0.6 + Math.random() * 0.4;
+    pPh[i] = Math.random() * Math.PI * 2;
+    pY[i] = -1;
+  }
+  // soft glowing dot sprite
+  const sprite = document.createElement('canvas'); sprite.width = sprite.height = 32;
+  { const s = sprite.getContext('2d'), gr = s.createRadialGradient(16, 16, 0, 16, 16, 16);
+    gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.25, 'rgba(255,255,255,0.85)');
+    gr.addColorStop(0.5, 'rgba(255,255,255,0.22)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+    s.fillStyle = gr; s.fillRect(0, 0, 32, 32); }
+
+  function levelAt(x) {
+    const f = x * (NPTS - 1), i = Math.floor(f), t = f - i;
+    const a = level[i], b = level[Math.min(i + 1, NPTS - 1)];
+    return a + (b - a) * (t * t * (3 - 2 * t));
+  }
+
+  const labelBox = document.getElementById('labels');
+  labelBox.innerHTML = LABELS.map(([f, t]) => `<span data-f="${f}">${t}</span>`).join('') + '<span class="end l">BASS</span><span class="end r">TREBLE</span>';
+  let lastLabelKey = '';
+  function placeLabels(mx, y) {
+    const key = W + 'x' + H; if (key === lastLabelKey) return; lastLabelKey = key;
+    labelBox.style.top = y + 'px';
+    labelBox.querySelectorAll('span[data-f]').forEach(el => {
+      el.style.left = (mx + (W - 2 * mx) * Math.log(+el.dataset.f / FMIN) / Math.log(FMAX / FMIN)) + 'px';
+    });
+    labelBox.querySelector('.l').style.left = mx + 'px';
+    labelBox.querySelector('.r').style.left = (W - mx) + 'px';
+  }
+
+  // =====================================================================
+  //  Preset 1 — LINE: the flat particle spectrum line
+  // =====================================================================
+  let time = 0;
+  function drawLine(dt) {
+
+    const portrait = H > W;
+    const mx = W * (portrait ? 0.05 : 0.07);
+    const base = H * 0.64;
+    const amp = H * (portrait ? 0.42 : 0.44);
+    const step = Math.min(1, dt * 60);
+
+    // afterimage: fade the previous frame so moving dots leave short streaks
+    g.globalCompositeOperation = 'source-over';
+    g.fillStyle = 'rgba(0,0,0,0.75)';
+    g.fillRect(0, 0, W, H);
+
+    g.globalCompositeOperation = 'lighter';
+    const sc = MOBILE ? 1.15 : 1;
+    for (let i = 0; i < NP; i++) {
+      const x = pX[i];
+      const lv = levelAt(x);
+      const boost = 1 + kick * 0.45 * (1 - x) * (1 - x);
+      // the ribbon spreads wider where it's loud, and on kicks
+      const spread = 3 + lv * 26 + kick * 22 * (1 - x);
+      const drift = Math.sin(time * 1.3 + pPh[i]) * 1.5;
+      const target = base - lv * boost * amp + pOff[i] * spread + drift;
+      if (pY[i] < 0) pY[i] = base;
+      // up (louder) = instant, on the beat; down = fast settle
+      pY[i] = target < pY[i] ? target : pY[i] + (target - pY[i]) * Math.min(1, 0.45 * step);
+      const px = mx + (W - 2 * mx) * x;
+      const s = pS[i] * sc * (1 + lv * 0.4) * 1.5;
+      const al = Math.min(1, pA[i] * (0.35 + lv * 0.9 + kick * 0.3 * (1 - x)));
+      // same heat gradient as Traveler / Ring: deep blue floor -> violet -> magenta -> amber -> white-hot peaks
+      const [cr, cg, cb] = heat(Math.pow(lv * boost, 1.1));
+      const r0 = s * 0.42;
+      g.globalAlpha = 1;
+      g.fillStyle = `rgba(${cr},${cg},${cb},${(al * 0.16).toFixed(3)})`;
+      g.beginPath(); g.arc(px, pY[i], r0 * 2.4, 0, 6.2832); g.fill();      // soft glow
+      g.fillStyle = `rgba(${cr},${cg},${cb},${al.toFixed(3)})`;
+      g.beginPath(); g.arc(px, pY[i], r0, 0, 6.2832); g.fill();            // core
+      // faint reflection under the baseline
+      if (i % 2 === 0) {
+        const ry = base + (base - pY[i]) * 0.26 + 4;
+        g.fillStyle = `rgba(${cr},${cg},${cb},${(al * 0.14).toFixed(3)})`;
+        g.beginPath(); g.arc(px, ry, r0 * 0.8, 0, 6.2832); g.fill();
+      }
+    }
+    g.globalAlpha = 1;
+
+    // baseline
+    g.globalCompositeOperation = 'source-over';
+    g.fillStyle = 'rgba(255,255,255,0.07)'; g.fillRect(mx, base, W - 2 * mx, 1);
+    placeLabels(mx, base + amp * 0.28 + 30);
+  }
+
+  // =====================================================================
+  //  Preset 2 — GRID: copies of the line form a particle grid to the horizon.
+  //  Rows = the spectrum over time (front = now, older rows flow back),
+  //  each row tiles left/right (mirrored), column dots join the rows.
+  //  Rendered with WebGL on a second canvas.
+  // =====================================================================
+  const glc = document.getElementById('gl');
+  const gl = glc.getContext('webgl', { antialias: false, alpha: false });
+  const GRID_OK = !!gl && gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS) > 0;
+  const TW = 256, TH = 256;                         // history texture: spectrum x time
+  const K = 2;                                      // frames of history per grid row
+  const ROWS = MOBILE ? 84 : 116;                 // more rows: the far edge sits much further away
+  const DZ = 0.40, LC = 7.0;
+  const CYL_C = 4 * LC;                             // circumference = 4 copies (2 mirrored pairs) so the seam is invisible
+  const CYL_R = CYL_C / (2 * Math.PI);
+  let gridFrame = 0, texHead = 0, gp = null;
+  const texRow = new Uint8Array(TW * 4);          // R level, G kick, B 'audio was playing'
+  const SPIN_STEP = 0.0035;                         // each new ring is stamped this much further round (radians)
+
+  function m4persp(fov, a, n, f) { const t = 1 / Math.tan(fov / 2), nf = 1 / (n - f); return [t/a,0,0,0, 0,t,0,0, 0,0,(f+n)*nf,-1, 0,0,2*f*n*nf,0]; }
+  function m4mul(a, b) { const o = new Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k*4+r] * b[c*4+k]; o[c*4+r] = s; } return o; }
+  const m4rotX = t => [1,0,0,0, 0,Math.cos(t),Math.sin(t),0, 0,-Math.sin(t),Math.cos(t),0, 0,0,0,1];
+  const m4trans = (x, y, z) => [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1];
+  const m4rotY = t => [Math.cos(t),0,-Math.sin(t),0, 0,1,0,0, Math.sin(t),0,Math.cos(t),0, 0,0,0,1];
+
+  // ---- drag to spin, pinch / wheel to zoom, with momentum ----
+  // Camera orbits a point a little way into the grid. Defaults match the original view.
+  // Starting view = the user's chosen angle (best view of the waveform). Not shifted or zoomed.
+  // Starting view for each 3D preset (from the user's screenshots)
+  const DEFS = { traveler: { yaw: -3.139, pitch: 0.014, zoom: 0.35 },
+                 traveler2: { yaw: -6.286, pitch: 0.001, zoom: 0.495 } };
+  const savedViews = {};
+  let curView = 'traveler';
+  let yaw = DEFS.traveler.yaw, pitch = DEFS.traveler.pitch, vYaw = 0, vPitch = 0, zoom = DEFS.traveler.zoom;
+  function loadView(name) {
+    savedViews[curView] = { yaw, pitch, zoom };
+    const v = savedViews[name] || DEFS[name]; curView = name;
+    yaw = v.yaw; pitch = v.pitch; zoom = v.zoom; vYaw = vPitch = 0;
+  }
+  const ptrs = new Map(); let pinch0 = 0, zoom0 = 1, lastMove = 0;
+  const VIEW_LOCKED = true;                         // camera is fixed: no drag-to-rotate, pinch or scroll zoom
+  glc.addEventListener('pointerdown', e => { if (VIEW_LOCKED) return; glc.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    vYaw = vPitch = 0; if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinch0 = Math.hypot(a.x - b.x, a.y - b.y); zoom0 = zoom; } });
+  glc.addEventListener('pointermove', e => {
+    if (VIEW_LOCKED) return;
+    const p = ptrs.get(e.pointerId); if (!p) return;
+    const dx = e.clientX - p.x, dy = e.clientY - p.y; p.x = e.clientX; p.y = e.clientY;
+    if (ptrs.size === 1 && pitch !== null) {
+      const k = 2.4 / Math.min(W, H);
+      yaw += dx * k; pitch = Math.max(-1.4, Math.min(1.5, pitch + dy * k));
+      vYaw = dx * k; vPitch = dy * k; lastMove = performance.now();
+    } else if (ptrs.size === 2) {
+      const [a, b] = [...ptrs.values()]; const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (pinch0 > 0) zoom = Math.max(0.35, Math.min(4, zoom0 * d / pinch0));
+      vYaw = vPitch = 0;
+    }
+  });
+  const endPtr = e => { ptrs.delete(e.pointerId); if (performance.now() - lastMove > 80) vYaw = vPitch = 0; if (ptrs.size < 2) pinch0 = 0; };
+  glc.addEventListener('pointerup', endPtr); glc.addEventListener('pointercancel', endPtr);
+  glc.addEventListener('wheel', e => { e.preventDefault(); if (VIEW_LOCKED) return; zoom = Math.max(0.35, Math.min(4, zoom * Math.exp(-e.deltaY * 0.0015))); }, { passive: false });
+  glc.addEventListener('dblclick', () => { if (VIEW_LOCKED) return; const v = DEFS[curView]; yaw = v.yaw; pitch = v.pitch; zoom = v.zoom; vYaw = vPitch = 0; });   // double-tap: reset view
+
+
+  // ---- particle sky: a dome of faint dots above the grid that twinkle with the highs and flash on kicks ----
+  let sky = null, enabledLocs = [];
+  function useAttrs(list) {
+    enabledLocs.forEach(l => gl.disableVertexAttribArray(l)); enabledLocs = [];
+    list.forEach(a => { gl.bindBuffer(gl.ARRAY_BUFFER, a.b); gl.enableVertexAttribArray(a.loc);
+      gl.vertexAttribPointer(a.loc, a.size, gl.FLOAT, false, 0, 0); enabledLocs.push(a.loc); });
+  }
+  function setupSky(sh, FS) {
+    const VS = `
+      precision highp float;
+      attribute vec4 aS;          // x, y, z, random
+      uniform sampler2D uT;
+      uniform float uHead, uKick, uTime, uSize;
+      uniform mat4 uMV, uP;
+      varying float vA;
+      varying vec3 vC;
+      void main() {
+        float rnd = aS.w;
+        float t = 0.42 + 0.58 * fract(rnd * 7.13);          // each dot listens to one band, mostly mids-highs
+        float lv = texture2D(uT, vec2((t * ${(TW - 1).toFixed(1)} + 0.5) / ${TW.toFixed(1)}, (uHead + 0.5) / ${TH.toFixed(1)})).r;
+        float tw = 0.5 + 0.5 * sin(uTime * (0.8 + rnd * 2.5) + rnd * 60.0);
+        vec4 mv = uMV * vec4(aS.xyz, 1.0);
+        gl_Position = uP * mv;
+        gl_PointSize = uSize * (0.6 + rnd * 0.9) * (1.0 + lv * 1.5 + uKick * 1.1);
+        vA = (0.16 + lv * 1.0 + uKick * 0.55) * (0.3 + 0.7 * tw);
+        vC = mix(vec3(0.60, 0.62, 1.0), vec3(1.0, 0.80, 0.58), clamp(lv * 1.2 + uKick * 0.3, 0.0, 1.0));
+      }`;
+    const prog = gl.createProgram();
+    gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(prog);
+    const N = MOBILE ? 6000 : 10000, data = new Float32Array(N * 4);
+    for (let i = 0; i < N; i++) {
+      const el = -0.06 + Math.pow(Math.random(), 2.0) * 1.35;   // more dots near the horizon
+      const az = Math.random() * Math.PI * 2, R = 32 + Math.random() * 50;
+      data[i*4]   = Math.cos(el) * Math.sin(az) * R;
+      data[i*4+1] = 0.4 + Math.sin(el) * R;
+      data[i*4+2] = -6.0 + Math.cos(el) * Math.cos(az) * R;
+      data[i*4+3] = Math.random();
+    }
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    const U = {}; ['uT','uHead','uKick','uTime','uSize','uMV','uP'].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+    gl.useProgram(prog); gl.uniform1i(U.uT, 0);
+    sky = { prog, U, count: N, attrs: [{ b, loc: gl.getAttribLocation(prog, 'aS'), size: 4 }] };
+  }
+  function drawSky(MV, P) {
+    if (!sky) return;
+    gl.useProgram(sky.prog); useAttrs(sky.attrs);
+    gl.uniform1f(sky.U.uHead, texHead);
+    gl.uniform1f(sky.U.uKick, Math.min(1, kick));
+    gl.uniform1f(sky.U.uTime, time);
+    gl.uniform1f(sky.U.uSize, (MOBILE ? 2.6 : 2.2) * DPR);
+    gl.uniformMatrix4fv(sky.U.uMV, false, MV);
+    gl.uniformMatrix4fv(sky.U.uP, false, P);
+    gl.drawArrays(gl.POINTS, 0, sky.count);
+  }
+
+  function setupGrid() {
+    if (!GRID_OK) return;
+    const VS = `
+      precision highp float;
+      attribute vec3 aP;          // x, row index, sub-step between rows (0 for row dots)
+      attribute float aKind;      // 1 = row dot, 0 = column dot
+      uniform sampler2D uT;
+      uniform float uHead, uPhase, uXoff, uAmp, uSize, uRows, uFlip, uCeil, uFocus, uCylR, uSpin;
+      uniform mat4 uMV, uP;
+      varying float vA;
+      varying float vB;
+      varying vec3 vC;
+      float hAt(float x, float r) {
+        float tile = floor(x / ${LC.toFixed(1)});
+        float t = fract(x / ${LC.toFixed(1)});
+        if (mod(tile, 2.0) > 0.5) t = 1.0 - t;     // mirror every other copy so ends meet
+        float row = uHead - r * ${K.toFixed(1)};
+        vec4 s = texture2D(uT, vec2((t * ${(TW - 1).toFixed(1)} + 0.5) / ${TW.toFixed(1)}, (row + 0.5) / ${TH.toFixed(1)}));
+        float bass = (1.0 - t) * (1.0 - t);
+        return s.r * (1.0 + s.g * 0.5 * bass);
+      }
+      float actAt(float r) {                       // was there audio when this row was recorded?
+        float row = uHead - r * ${K.toFixed(1)};
+        return texture2D(uT, vec2(0.5, (row + 0.5) / ${TH.toFixed(1)})).b;
+      }
+      vec3 hsv2rgb(vec3 c) {
+        vec3 p = abs(fract(c.xxx + vec3(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+        return c.z * mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), c.y);
+      }
+      void main() {
+        float x = aP.x + uXoff, r = aP.y, sub = aP.z;
+        float h = mix(hAt(x, r), hAt(x, r + 1.0), sub);
+        // colour by height (heat map): deep blue floor -> violet -> magenta -> coral -> amber -> white-hot peaks
+        float hc = clamp(pow(h, 1.1), 0.0, 1.0);
+        vec3 c0 = vec3(0.16, 0.22, 0.85), c1 = vec3(0.55, 0.25, 0.95), c2 = vec3(0.95, 0.30, 0.70),
+             c3 = vec3(1.00, 0.48, 0.32), c4 = vec3(1.00, 0.80, 0.45), c5 = vec3(1.0, 0.98, 0.92);
+        vec3 col = hc < 0.2 ? mix(c0, c1, hc / 0.2)
+                 : hc < 0.4 ? mix(c1, c2, (hc - 0.2) / 0.2)
+                 : hc < 0.6 ? mix(c2, c3, (hc - 0.4) / 0.2)
+                 : hc < 0.8 ? mix(c3, c4, (hc - 0.6) / 0.2)
+                 : mix(c4, c5, (hc - 0.8) / 0.2);
+        vC = col;
+        float z = (r + sub + uPhase) * ${DZ.toFixed(2)};
+        // resting ring: the front row stays visible when no audio is playing
+        float rest = (r < 0.5 && sub < 0.01) ? 1.0 - smoothstep(0.3, 0.7, actAt(0.0)) : 0.0;
+        float yy = pow(h, 1.3) * uAmp;                // pow: peaks stand out more than the floor
+        // wrap the grid around a cylinder: x becomes the angle, peaks point in toward the axis
+        // each ring keeps the angle it was born with: newer rings are turned a little further
+        float age = (r + sub + uPhase) * ${K.toFixed(1)};
+        float th = aP.x / uCylR + uSpin - age * ${SPIN_STEP.toFixed(5)}, rr = max(0.3, uCylR - yy);
+        vec4 mv = uMV * vec4(rr * sin(th), uCylR - rr * cos(th), -z, 1.0);
+        gl_Position = uP * mv;
+        float d = -mv.z;
+        float fog = exp(-max(0.0, z - 2.0) * 0.038)   // fade by depth into the grid, not camera distance
+                   * smoothstep(uRows, uRows * 0.55, r) * max(smoothstep(0.0, 0.6, r + uPhase), rest);
+        // depth of field: dots nearer than the focus distance swell into soft out-of-focus discs
+        float blur = clamp((uFocus - d) / (uFocus * 0.8), 0.0, 1.0);
+        blur = max(blur, clamp((d - uFocus * 1.5) / (uFocus * 1.5), 0.0, 0.6));   // far side softens a little too
+        blur = blur * blur * (3.0 - 2.0 * blur);
+        float grow = 1.0 + blur * 6.0;
+        // only draw rings recorded while audio played; the front ring always shows (the resting ring)
+        float act = max(smoothstep(0.3, 0.7, mix(actAt(r), actAt(r + 1.0), sub)), rest);
+        gl_PointSize = act < 0.01 ? 0.0 : min(uSize * (0.9 + h * 0.9) / d, uSize * 0.32) * grow;
+        vB = blur;
+        vA = (aKind > 0.5 ? (0.45 + h * 1.4) : (0.16 + h * 0.55)) * fog / (grow * grow) * (1.0 - blur * 0.35) * act;   // same light spread over a bigger disc (area grows with size squared)
+      }`;
+    const FS = `
+      precision mediump float;
+      varying float vA;
+      varying float vB;
+      varying vec3 vC;
+      void main() {
+        vec2 c = gl_PointCoord - 0.5; float d = dot(c, c) * 4.0;
+        if (d > 1.0) discard;
+        float sharp = (1.0 - d) * (1.0 - d);
+        float bokeh = smoothstep(1.0, 0.55, d) * 0.85 + 0.15 * (1.0 - d);   // flat, soft-edged disc
+        float a = mix(sharp, bokeh, vB);
+        gl_FragColor = vec4(vC, a * clamp(vA * 1.6, 0.0, 1.0));   // colour is dimmer than white, so lift it
+      }`;
+    const sh = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(prog); gl.useProgram(prog);
+
+    // lattice: dense dots along each row, sparser columns with in-between dots
+    const HALF = CYL_C / 2, DXR = MOBILE ? 0.016 : 0.011, DXC = LC / 20, SUB = 5;
+    const P = [], Kd = [];
+    for (let r = 0; r < ROWS; r++) {
+      for (let x = -HALF; x <= HALF; x += DXR) { P.push(x + (Math.random() - 0.5) * DXR * 0.6, r, 0); Kd.push(1); }
+      for (let x = -HALF; x <= HALF; x += DXC) for (let s = 1; s < SUB; s++) { P.push(x, r, s / SUB); Kd.push(0); }
+    }
+    const attrs = [];
+    const buf = (data, name, size) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+      attrs.push({ b, loc: gl.getAttribLocation(prog, name), size }); };
+    buf(P, 'aP', 3); buf(Kd, 'aKind', 1);
+
+    const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, TW, TH, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(TW * TH * 4));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE); gl.disable(gl.DEPTH_TEST);
+    gl.clearColor(0, 0, 0, 1);
+    const U = {}; ['uT','uHead','uPhase','uXoff','uAmp','uSize','uRows','uFlip','uCeil','uFocus','uCylR','uSpin','uMV','uP'].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+    gl.uniform1i(U.uT, 0); gl.uniform1f(U.uRows, ROWS);
+    gp = { count: Kd.length, U, prog, attrs };
+  }
+  try { setupGrid(); } catch (e) { gp = null; errEl.textContent = 'Grid view is not supported on this device.'; }
+
+  function resizeGL() { glc.width = Math.round(W * DPR); glc.height = Math.round(H * DPR); if (gl) gl.viewport(0, 0, glc.width, glc.height); }
+  resizeGL(); addEventListener('resize', resizeGL);
+
+  // every frame: push the current spectrum into the history texture
+  function pushGridHistory() {
+    if (!gp) return;
+    gridFrame++;
+    texHead = (texHead + 1) % TH;
+    const playing = vizPlaying;
+    let mx = 0;
+    for (let i = 0; i < TW; i++) {
+      const v = Math.min(1, levelAt(i / (TW - 1))); if (v > mx) mx = v;
+      texRow[i * 4] = Math.round(v * 255);
+      texRow[i * 4 + 1] = Math.round(Math.min(1, kick) * 255);
+    }
+    const active = playing && mx > 0.03 ? 255 : 0;
+    for (let i = 0; i < TW; i++) { texRow[i * 4 + 2] = active; texRow[i * 4 + 3] = 255; }
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, texHead, TW, 1, gl.RGBA, gl.UNSIGNED_BYTE, texRow);
+  }
+
+  let gridX = 3.5;                                   // start centred on a copy: bass left, treble right
+  let spinA = 0;
+  function drawGrid(dt) {
+    if (!gp) { drawLine(dt); return; }
+    const portrait = H > W;
+    const ph = gridFrame % K;
+    const U = gp.U;
+    const P = m4persp((portrait ? 62 : 48) * Math.PI / 180, W / H, 0.1, 140);
+    // orbit camera around a pivot inside the grid
+    const PIV_Z = -10.0, PIV_Y = CYL_R;             // orbit the cylinder's centre line
+    const relY = (portrait ? 2.0 : 1.7) - 0.4, relZ = 7.2;   // keeps the same camera distance as before
+    if (pitch === null) pitch = Math.atan2(relY, relZ) + (portrait ? 0.08 : 0.06);
+    if (ptrs.size === 0) {                           // momentum after a flick
+      yaw += vYaw; pitch = Math.max(-1.4, Math.min(1.5, pitch + vPitch));
+      const damp = Math.pow(0.92, dt * 60); vYaw *= damp; vPitch *= damp;
+    }
+    const dist = Math.hypot(relY, relZ) / zoom;
+    const MV = m4mul(m4trans(0, 0, -dist), m4mul(m4rotX(pitch), m4mul(m4rotY(yaw), m4trans(0, -PIV_Y, -PIV_Z))));
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(gp.prog); useAttrs(gp.attrs);
+    gl.uniform1f(U.uHead, ((texHead - ph) % TH + TH) % TH);
+    gl.uniform1f(U.uPhase, ph / K);
+    gl.uniform1f(U.uXoff, gridX);
+    gl.uniform1f(U.uAmp, 3.4);
+    gl.uniform1f(U.uSize, (MOBILE ? 13 : 12) * DPR * Math.max(1, Math.pow(1 / zoom, 0.8)));   // dots stay visible when zoomed out
+    gl.uniformMatrix4fv(U.uMV, false, MV);
+    gl.uniformMatrix4fv(U.uP, false, P);
+    gl.uniform1f(U.uCeil, 9.0);
+    gl.uniform1f(U.uFocus, dist * 0.9);              // focus on the waveform near the pivot
+    gl.uniform1f(U.uCylR, CYL_R);
+    gl.uniform1f(U.uSpin, (gridFrame * SPIN_STEP) % (Math.PI * 2));   // angle of the newest ring
+    gl.drawArrays(gl.POINTS, 0, gp.count);   // one continuous cylinder
+    // debug readout of the current view (screenshot it to set a new default)
+    const txt = `yaw ${yaw.toFixed(3)}  pitch ${pitch.toFixed(3)}  zoom ${zoom.toFixed(3)}  ${portrait ? 'portrait' : 'landscape'}`;
+    if (txt !== lastDbg) { dbg.textContent = txt; lastDbg = txt; }
+  }
+  const dbg = document.getElementById('dbg'); let lastDbg = '';
+
+
+  // =====================================================================
+  //  Preset — RING: the particle line bent into a full circle, standing still.
+  //  Bass at the bottom, treble at the top, mirrored left/right so it closes.
+  //  Peaks push outward; colours use the same heat gradient as Traveler.
+  // =====================================================================
+  const HEAT = [[0.16,0.22,0.85],[0.55,0.25,0.95],[0.95,0.30,0.70],[1.00,0.48,0.32],[1.00,0.80,0.45],[1.0,0.98,0.92]];
+  function heat(h) {
+    const x = Math.max(0, Math.min(0.999, h)) * 5, i = Math.floor(x), f = x - i, a = HEAT[i], b = HEAT[i + 1];
+    return [(a[0] + (b[0] - a[0]) * f) * 255 | 0, (a[1] + (b[1] - a[1]) * f) * 255 | 0, (a[2] + (b[2] - a[2]) * f) * 255 | 0];
+  }
+  const RN = MOBILE ? 1300 : 2000;
+  const rA = new Float32Array(RN), rOff = new Float32Array(RN), rS = new Float32Array(RN), rAl = new Float32Array(RN), rPh = new Float32Array(RN), rR = new Float32Array(RN);
+  for (let i = 0; i < RN; i++) {
+    rA[i] = (i + Math.random()) / RN * Math.PI * 2;
+    const halo = Math.random() < 0.28;
+    rOff[i] = gauss() * (halo ? 1.0 : 0.22);
+    rS[i] = halo ? 0.7 + Math.random() * 1.0 : 1.0 + Math.random() * 1.3;
+    rAl[i] = halo ? 0.25 + Math.random() * 0.3 : 0.6 + Math.random() * 0.4;
+    rPh[i] = Math.random() * Math.PI * 2;
+    rR[i] = -1;
+  }
+  function drawRing(dt) {
+    const cx = W / 2, cy = H * 0.48;
+    const R0 = Math.min(W, H) * 0.22, amp = Math.min(W, H) * (MOBILE ? 0.2 : 0.24);
+    const step = Math.min(1, dt * 60);
+    g.globalCompositeOperation = 'source-over';
+    g.fillStyle = 'rgba(0,0,0,0.75)'; g.fillRect(0, 0, W, H);
+    g.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < RN; i++) {
+      const a = rA[i];
+      // angle 0 = bottom. distance round from the bottom (0..1 on each side) = bass..treble
+      const x = Math.abs(((a / Math.PI) + 1) % 2 - 1);
+      const t = 1 - x;
+      const lv = levelAt(t);
+      const bass = (1 - t) * (1 - t);
+      const boost = 1 + kick * 0.45 * bass;
+      const spread = 2 + lv * 18 + kick * 16 * bass;
+      const target = R0 + lv * boost * amp + rOff[i] * spread + Math.sin(time * 1.3 + rPh[i]) * 1.2;
+      if (rR[i] < 0) rR[i] = R0;
+      rR[i] = target > rR[i] ? target : rR[i] + (target - rR[i]) * Math.min(1, 0.45 * step);   // out = instant, back = quick settle
+      const px = cx + Math.sin(a) * rR[i], py = cy + Math.cos(a) * rR[i];
+      const [cr, cg, cb] = heat(Math.pow(lv * boost, 1.1));
+      const al = Math.min(1, rAl[i] * (0.4 + lv * 1.0 + kick * 0.3 * bass));
+      const sz = rS[i] * (MOBILE ? 0.85 : 1) * (1 + lv * 0.4);
+      g.fillStyle = `rgba(${cr},${cg},${cb},${(al * 0.14).toFixed(3)})`;
+      g.beginPath(); g.arc(px, py, sz * 2.4, 0, 6.2832); g.fill();          // soft glow
+      g.fillStyle = `rgba(${cr},${cg},${cb},${al.toFixed(3)})`;
+      g.beginPath(); g.arc(px, py, sz, 0, 6.2832); g.fill();                // core
+    }
+    g.globalCompositeOperation = 'source-over';
+  }
+
+  // =====================================================================
+  //  Presets + main loop
+  // =====================================================================
+  const PRESETS = {
+    line: { name: 'Line', draw: drawLine, labels: true, gl: false },
+    traveler: { name: 'Traveler', draw: drawGrid, labels: false, gl: true },
+    traveler2: { name: 'Traveler 2', draw: drawGrid, labels: false, gl: true },
+    ring: { name: 'Ring', draw: drawRing, labels: false, gl: false },
+  };
+  const ORDER = ['line', 'traveler', 'traveler2', 'ring'];
+  const ALIAS = { grid: 'traveler' };                // old links / saved choice still work
+  let preset = (location.hash || '').slice(1); preset = ALIAS[preset] || preset;
+  if (!PRESETS[preset]) preset = 'traveler2';        // always opens on Traveler 2
+  function applyPreset(p) {
+    if (PRESETS[p].gl && !gp) p = 'line';
+    if (DEFS[p] && p !== curView) loadView(p);
+    preset = p;
+    labelBox.style.display = PRESETS[p].labels ? '' : 'none';
+    dbg.style.display = 'none';                      // readout hidden now the view is locked
+    glc.style.display = PRESETS[p].gl ? 'block' : 'none';
+    canvas.style.display = PRESETS[p].gl ? 'none' : 'block';
+    try { localStorage.setItem('viz-preset', p); } catch (e) {}
+    if (location.hash.slice(1) !== p) history.replaceState(null, '', '#' + p);
+    g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+  }
+  addEventListener('hashchange', () => { let p = location.hash.slice(1); p = ALIAS[p] || p; if (PRESETS[p] && p !== preset) applyPreset(p); });
+  applyPreset(preset);
+
+  const stage = document.getElementById('stage');
+  window.HeySelector = {
+    setPlaying(on) { this.setClock(songTime(), on); },
+    // The current song's tempo, energy (0...1), and length in seconds.
+    setTrack(bpm, energy, duration) {
+      trackBpm = bpm >= 40 && bpm <= 250 ? bpm : 118;
+      trackEnergy = Math.max(0, Math.min(1, energy));
+      trackDuration = duration || 0;
+      lastBeat = Math.floor(songTime() * trackBpm / 60);
+    },
+    // The player's real position; between syncs the page counts forward on its own.
+    setClock(time, on) {
+      const jumped = Math.abs(time - songTime()) > 1;
+      clockTime = time; clockAt = performance.now(); vizPlaying = !!on;
+      if (jumped) lastBeat = Math.floor(time * trackBpm / 60);       // no burst of hits after a seek
+    },
+    setMode(p) { p = ALIAS[p] || p; if (PRESETS[p] && p !== preset) applyPreset(p); return preset; },
+    // Keep the visual centred in the space the player sheet leaves (bottom on iPhone, right on wide screens).
+    setInset(bottom, right) {
+      stage.style.transform = right > 0 ? `translateX(${-right / 2}px)` : (bottom > 0 ? `translateY(${-bottom / 2}px)` : '');
+    },
+  };
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min((now - last) / 1000, 0.05); last = now; time += dt;
+    analyse(dt);
+    pushGridHistory();
+    PRESETS[preset].draw(dt);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
