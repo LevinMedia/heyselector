@@ -11,6 +11,9 @@ struct HomeView: View {
 
     @State private var prompt = ""
     @State private var generator = PlaylistGenerator()
+    /// The home conversation, saved and picked back up on launch. Nil means a new chat.
+    @State private var thread: ChatThread?
+    @State private var loadedThread = false
     @State private var path: [Playlist] = []
     @State private var showVoice = false
     @State private var showConversation = false
@@ -29,7 +32,6 @@ struct HomeView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         if !auth.isConnected || auth.sessionProblem != nil { reconnectBanner }
                         Spacer(minLength: 24)
-                        if !playlists.isEmpty { recents.padding(.bottom, 20) }
                         // Type right here; the conversation sheet opens once the request is sent.
                         Composer(text: $prompt, placeholder: "Ask HeySelector", isBusy: generator.isBusy,
                                  onSend: { send(); showConversation = true },
@@ -40,8 +42,9 @@ struct HomeView: View {
                         if composing {
                             Spacer().frame(height: 8)
                         } else {
+                            // Recent crates sit under the composer; they make way for the keyboard while typing.
+                            if !playlists.isEmpty { recents.padding(.top, 24) }
                             Spacer(minLength: 24)
-                            Spacer(minLength: 0)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -65,18 +68,19 @@ struct HomeView: View {
                 .safeAreaInset(edge: .bottom) { MiniPlayer(onOpen: openCrate(for:)).padding(.bottom, 6) }
                 // The conversation always happens in a sheet over everything, never inline.
                 .sheet(isPresented: $showConversation) {
-                    NewCrateSheet(generator: generator, prompt: $prompt, onSend: send,
-                                  onVoice: { showConversation = false; showVoice = true },
-                                  onOpen: { playlist in
-                                      showConversation = false
-                                      path.append(playlist)
-                                  },
-                                  onPlay: { playlist in Task { await music.play(playlist.orderedEntries) } })
+                    HomeConversationSheet(thread: thread, generator: generator, send: send,
+                                          onVoice: { showConversation = false; showVoice = true })
+                        .environment(\.openCrate) { crate in
+                            showConversation = false
+                            path = [crate]
+                        }
                 }
                 .fullScreenCover(isPresented: $showVoice) {
-                    VoiceModeView(context: "New crate", respond: voiceTurn) { showConversation = true }
+                    VoiceModeView(context: "HeySelector", respond: voiceTurn) { showConversation = true }
                 }
-                .sheet(isPresented: $showSettings) { SettingsSheet() }
+                .sheet(isPresented: $showSettings) {
+                    SettingsSheet(canClearHistory: !PlaylistGenerator.anyBusy, onClearHistory: { thread = nil })
+                }
             }
             .offset(x: showDrawer ? drawerWidth : 0)
             .overlay {
@@ -93,11 +97,21 @@ struct HomeView: View {
                 Drawer(playlists: playlists,
                        onOpen: { crate in closeDrawer(); path = [crate] },
                        onDelete: delete,
-                       onNewChat: { closeDrawer(); path = []; showConversation = true },
+                       onNewChat: { closeDrawer(); path = []; thread = nil; showConversation = true },
                        onSettings: { showSettings = true })
                     .frame(width: drawerWidth)
                     .transition(.move(edge: .leading))
             }
+        }
+        .onAppear {
+            // Starts OpenAI voice, which also clears out the earlier on-device voice models.
+            _ = OpenAIVoice.shared
+            #if DEBUG
+            Task { await auth.probeAPIKeyExchange() } // debug-only sign-in → API key test
+            #endif
+            guard !loadedThread else { return }
+            loadedThread = true
+            thread = ChatThread.latestHome(in: context)
         }
         .gesture(DragGesture(minimumDistance: 30).onEnded { drag in
             if drag.translation.width < -60 { closeDrawer() }
@@ -184,6 +198,7 @@ struct HomeView: View {
 
     private func delete(_ playlist: Playlist) {
         path.removeAll { $0.id == playlist.id }
+        ChatThread.deleteThread(forCrate: playlist.id, in: context)
         context.delete(playlist)
         try? context.save()
     }
@@ -193,25 +208,48 @@ struct HomeView: View {
         path = [crate]
     }
 
-    /// A spoken request makes a crate the same way a typed one does, then opens and plays it.
-    private func voiceTurn(_ request: String) async -> VoiceTurn {
-        guard let crate = await generator.generate(prompt: request, auth: auth, music: music, context: context) else {
-            return VoiceTurn(say: generator.reply ?? generator.error ?? "Sorry, I missed that. Say it again?")
+    /// The home chat, created when its first message is sent.
+    private func currentThread() -> ChatThread {
+        if let thread { return thread }
+        let fresh = ChatThread()
+        context.insert(fresh)
+        thread = fresh
+        return fresh
+    }
+
+    /// A spoken turn goes into the same saved conversation as typed ones. A new crate opens
+    /// and plays once the selector has said its piece.
+    private func voiceTurn(_ heard: String, update: @escaping (VoiceUpdate) -> Void) async -> VoiceTurn {
+        let thread = currentThread()
+        guard let outcome = await generator.send(heard, in: thread, focus: thread.latestCrate(in: context),
+                                                 auth: auth, music: music, context: context,
+                                                 onVoice: update) else {
+            return VoiceTurn(say: generator.error ?? "Sorry, I missed that. Say it again?")
         }
-        let say = [crate.understanding, crate.selectorMessage].filter { !$0.isEmpty }.joined(separator: " ")
-        return VoiceTurn(say: say) {
+        guard let crate = outcome.made else { return VoiceTurn(say: outcome.reply) }
+        return VoiceTurn(say: VoiceTurn.announce(crate)) {
             path = [crate]
             Task { await music.play(crate.orderedEntries) }
         }
     }
 
+    /// Sends what's typed in the home composer.
     private func send() {
-        let request = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !request.isEmpty, !generator.isBusy else { return }
+        let request = prompt
         prompt = ""
-        // The thread shows the selector's read, its progress, and its commentary;
-        // the user opens or plays the crate when they're ready.
-        Task { _ = await generator.generate(prompt: request, auth: auth, music: music, context: context) }
+        send(request)
+    }
+
+    private func send(_ request: String) {
+        let request = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !request.isEmpty, !generator.isBusy else { return }
+        let thread = currentThread()
+        // The thread shows the selector's read, its progress, and its reply;
+        // the user opens or plays a crate when they're ready.
+        Task {
+            await generator.send(request, in: thread, focus: thread.latestCrate(in: context),
+                                 auth: auth, music: music, context: context)
+        }
     }
 }
 
@@ -289,8 +327,24 @@ private struct Drawer: View {
 
 /// Settings, slid up from the bottom: the ChatGPT account, model, usage, and disconnect.
 private struct SettingsSheet: View {
+    /// Off while any reply (home or a crate's chat) is in progress, so a turn never saves into a deleted thread.
+    var canClearHistory = true
+    var onClearHistory: () -> Void
+
     @Environment(ChatGPTAuth.self) private var auth
+    @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
+    @Query(sort: \MemoryNote.createdAt, order: .reverse) private var notes: [MemoryNote]
+    @State private var confirmClear = false
+
+    @AppStorage(OpenAIVoice.voiceKey) private var openAIVoice = OpenAIVoice.defaultVoice
+
+    private var voiceStatus: String {
+        let openAI = OpenAIVoice.shared
+        guard openAI.hasKey else { return "Add OpenAI key" }
+        if case .problem = openAI.status { return "Check OpenAI key" }
+        return "OpenAI \u{00B7} \(openAIVoice.capitalized)"
+    }
 
     var body: some View {
         NavigationStack {
@@ -307,6 +361,26 @@ private struct SettingsSheet: View {
                     }
                     Link(destination: ChatGPTAuth.usageURL) { Label("Usage and limits", systemImage: "chart.bar") }
                 }
+                Section("Voice mode") {
+                    NavigationLink {
+                        VoiceSettingsView()
+                    } label: {
+                        LabeledContent("Voice", value: voiceStatus)
+                    }
+                }
+                Section {
+                    NavigationLink {
+                        MemoryList()
+                    } label: {
+                        LabeledContent("Memory", value: notes.isEmpty ? "Nothing yet" : "\(notes.count)")
+                    }
+                    Button("Clear chat history", role: .destructive) { confirmClear = true }
+                        .disabled(!canClearHistory)
+                } header: {
+                    Text("Conversation")
+                } footer: {
+                    Text("HeySelector keeps your chats and what it learns about your taste on this iPhone, and sends them to ChatGPT with your requests.")
+                }
                 Section {
                     Button(role: .destructive) {
                         Task { await auth.signOut(); dismiss() }
@@ -314,6 +388,17 @@ private struct SettingsSheet: View {
                         Label("Disconnect ChatGPT", systemImage: "xmark.circle")
                     }
                 }
+            }
+            .confirmationDialog("Clear all chat history?", isPresented: $confirmClear, titleVisibility: .visible) {
+                Button("Clear chat history", role: .destructive) {
+                    guard !PlaylistGenerator.anyBusy else { return }
+                    try? context.delete(model: ChatMessage.self)
+                    try? context.delete(model: ChatThread.self)
+                    try? context.save()
+                    onClearHistory()
+                }
+            } message: {
+                Text("Your crates stay. What HeySelector remembers about your taste stays too; manage that under Memory.")
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -328,51 +413,55 @@ private struct SettingsSheet: View {
     }
 }
 
-/// Making a new crate, as a conversation in a sheet over home.
-private struct NewCrateSheet: View {
+/// The home conversation, in a sheet over home.
+private struct HomeConversationSheet: View {
+    let thread: ChatThread?
     let generator: PlaylistGenerator
-    @Binding var prompt: String
-    var onSend: () -> Void
+    var send: (String) -> Void
     var onVoice: () -> Void
-    var onOpen: (Playlist) -> Void
-    var onPlay: (Playlist) -> Void
 
     @State private var detent: PresentationDetent = .large
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("New crate").font(.headline)
-                Spacer()
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 20)
-            .padding(.bottom, 8)
+        ConversationView(title: "HeySelector", thread: thread, generator: generator,
+                         emptyHint: "Tell me a mood, a scene, some artists, or a wild premise. I'll dig the crates.",
+                         autofocus: thread == nil && !generator.isRunning,
+                         onSend: send, onVoice: onVoice)
+            .background(Color(white: 0.06))
+            .presentationDetents([.medium, .large], selection: $detent)
+            .presentationBackground(Color(white: 0.06))
+            .presentationDragIndicator(.visible)
+            .preferredColorScheme(.dark)
+    }
+}
 
-            ScrollView {
-                if generator.request == nil {
-                    Text("Tell me a mood, a scene, some artists, or a wild premise. I'll dig the crates.")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16)
-                } else {
-                    CreationThread(generator: generator, onOpen: onOpen, onPlay: onPlay)
-                        .padding(20)
+/// What the selector remembers about the user, with swipe to forget.
+private struct MemoryList: View {
+    @Environment(\.modelContext) private var context
+    @Query(sort: \MemoryNote.createdAt, order: .reverse) private var notes: [MemoryNote]
+
+    var body: some View {
+        List {
+            if notes.isEmpty {
+                Text("As you talk, HeySelector remembers lasting things about your taste, like artists you love or sounds you can't stand.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(notes) { note in
+                Text(note.text)
+            }
+            .onDelete { offsets in
+                for index in offsets { context.delete(notes[index]) }
+                try? context.save()
+            }
+        }
+        .navigationTitle("Memory")
+        .toolbar {
+            if !notes.isEmpty {
+                Button("Forget all", role: .destructive) {
+                    try? context.delete(model: MemoryNote.self)
+                    try? context.save()
                 }
             }
-            .defaultScrollAnchor(.bottom)
-
-            Composer(text: $prompt, placeholder: "Ask HeySelector",
-                     isBusy: generator.isBusy, autofocus: generator.request == nil,
-                     onSend: onSend, onVoice: onVoice)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 12)
         }
-        .background(Color(white: 0.06))
-        .presentationDetents([.medium, .large], selection: $detent)
-        .presentationBackground(Color(white: 0.06))
-        .presentationDragIndicator(.visible)
-        .preferredColorScheme(.dark)
     }
 }

@@ -217,14 +217,15 @@ struct SourceLinks: View {
 }
 
 /// Voice mode: a full-screen, hands-free conversation. It listens, transcribes on-device,
-/// answers out loud, and listens again until the user ends it.
+/// answers out loud, and listens again until the user ends it. Talk over a reply to cut in.
 struct VoiceModeView: View {
     var context: String
     var onKeyboard: () -> Void
     @State private var session: VoiceSession
     @Environment(\.dismiss) private var dismiss
 
-    init(context: String, respond: @escaping (String) async -> VoiceTurn, onKeyboard: @escaping () -> Void) {
+    init(context: String, respond: @escaping (String, @escaping (VoiceUpdate) -> Void) async -> VoiceTurn,
+         onKeyboard: @escaping () -> Void) {
         self.context = context
         self.onKeyboard = onKeyboard
         _session = State(initialValue: VoiceSession(respond: respond))
@@ -251,6 +252,19 @@ struct VoiceModeView: View {
                             .foregroundStyle(.white.opacity(0.6))
                             .multilineTextAlignment(.center)
                             .lineLimit(3)
+                    }
+                    // The voice couldn't speak (no fallback to another voice): show the reply instead.
+                    if let problem = session.voiceProblem {
+                        if !session.reply.isEmpty {
+                            Text(session.reply)
+                                .font(.body)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(6)
+                        }
+                        Label(problem, systemImage: "speaker.slash")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                            .multilineTextAlignment(.center)
                     }
                     if case .failed(let message) = session.phase {
                         Text(message)
@@ -280,8 +294,8 @@ struct VoiceModeView: View {
         .preferredColorScheme(.dark)
         .task { await session.start() }
         .onDisappear { session.stop() }
-        // A turn that hands off (playing a new crate) closes voice once it's spoken.
-        .onChange(of: session.handedOff) { _, done in
+        // A turn that hands off (playing a new crate), or a long silence, closes voice.
+        .onChange(of: session.isOver) { _, done in
             if done { dismiss() }
         }
     }

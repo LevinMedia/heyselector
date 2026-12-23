@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Speech
 import WhisperKit
 
 /// Whisper running on the phone through WhisperKit. The model downloads once on first use,
@@ -25,15 +26,14 @@ final class WhisperTranscriber {
             return
         }
         let task = Task<WhisperKit, Error> {
-            var folder = UserDefaults.standard.string(forKey: Self.folderKey)
-            if let saved = folder, !FileManager.default.fileExists(atPath: saved) { folder = nil }
+            var folder = ModelLocation.load(key: Self.folderKey)
             if folder == nil {
                 let url = try await WhisperKit.download(variant: Self.variant) { progress in
                     let fraction = progress.fractionCompleted
                     Task { @MainActor in onProgress(fraction) }
                 }
                 folder = url.path
-                UserDefaults.standard.set(url.path, forKey: Self.folderKey)
+                ModelLocation.save(url, key: Self.folderKey)
             }
             let config = WhisperKitConfig(modelFolder: folder, verbose: false, logLevel: .error,
                                           prewarm: true, load: true, download: false)
@@ -62,25 +62,214 @@ final class WhisperTranscriber {
     }
 }
 
-/// Captures the mic as 16 kHz mono floats for Whisper and reports a live level for the UI
-/// and for detecting when the user stops talking.
-final class MicRecorder: @unchecked Sendable {
+/// Remembers where a downloaded model lives, relative to the app's home folder. iOS moves the
+/// app's container (and with it every absolute path) when the app is updated, so an absolute
+/// path saved last version points nowhere and the model would download all over again.
+enum ModelLocation {
+    static func save(_ url: URL, key: String) {
+        UserDefaults.standard.set(relative(url.path), forKey: key)
+    }
+
+    /// The model's folder if it's still on disk.
+    static func load(key: String) -> String? {
+        guard let stored = UserDefaults.standard.string(forKey: key) else { return nil }
+        let path = NSHomeDirectory() + "/" + relative(stored)
+        return FileManager.default.fileExists(atPath: path) ? path : nil
+    }
+
+    /// The part of a path inside the app's home folder ("Documents/…"). Also converts the
+    /// absolute paths earlier versions saved.
+    private static func relative(_ path: String) -> String {
+        let home = NSHomeDirectory() + "/"
+        if path.hasPrefix(home) { return String(path.dropFirst(home.count)) }
+        for marker in ["/Documents/", "/Library/"] {
+            if let range = path.range(of: marker) { return String(path[path.index(after: range.lowerBound)...]) }
+        }
+        return path
+    }
+}
+
+/// Apple's speech recognizer, on-device only, used while Whisper is still downloading so voice
+/// works the first time it's opened. Audio never leaves the phone either way.
+@MainActor
+enum AppleTranscriber {
+    static let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+
+    /// True when on-device recognition is available and the user allowed it.
+    static var isAvailable: Bool {
+        SFSpeechRecognizer.authorizationStatus() == .authorized
+            && recognizer?.supportsOnDeviceRecognition == true
+            && recognizer?.isAvailable == true
+    }
+
+    /// Asks for speech recognition permission if it hasn't been asked yet.
+    static func authorize() async {
+        guard SFSpeechRecognizer.authorizationStatus() == .notDetermined,
+              recognizer?.supportsOnDeviceRecognition == true else { return }
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            SFSpeechRecognizer.requestAuthorization { _ in done.resume() }
+        }
+    }
+
+    /// Transcribes 16 kHz mono samples. Returns nil when nothing was recognized.
+    static func transcribe(_ samples: [Float]) async -> String? {
+        guard isAvailable, let recognizer, !samples.isEmpty,
+              let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count))
+        else { return nil }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { source in
+            buffer.floatChannelData?[0].update(from: source.baseAddress!, count: samples.count)
+        }
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.addsPunctuation = true
+        request.shouldReportPartialResults = false
+        request.append(buffer)
+        request.endAudio()
+
+        let text: String? = await withCheckedContinuation { continuation in
+            let once = Once()
+            recognizer.recognitionTask(with: request) { result, error in
+                if let result, result.isFinal {
+                    once.run { continuation.resume(returning: result.bestTranscription.formattedString) }
+                } else if error != nil {
+                    once.run { continuation.resume(returning: nil) }
+                }
+            }
+        }
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+/// Transcribes the user's turn live, on the device, while they talk, so voice mode can tell
+/// whether they sound finished when they pause. Only the words are kept, never the audio.
+final class LiveTranscriber: @unchecked Sendable {
+    private let lock = NSLock()
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var latest = ""
+    private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+
+    /// The words so far this turn.
+    var text: String { lock.withLock { latest } }
+
+    /// Starts a new turn. Does nothing if on-device recognition isn't available.
+    @MainActor
+    func start() {
+        stop()
+        guard AppleTranscriber.isAvailable, let recognizer = AppleTranscriber.recognizer else { return }
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = false
+        let task = recognizer.recognitionTask(with: request) { [weak self] result, _ in
+            guard let self, let result else { return }
+            let words = result.bestTranscription.formattedString
+            self.lock.withLock { if self.request === request { self.latest = words } }
+        }
+        lock.withLock {
+            self.request = request
+            self.task = task
+            latest = ""
+        }
+    }
+
+    /// Feeds 16 kHz mono audio (from the audio thread).
+    func append(_ samples: [Float]) {
+        guard let request = lock.withLock({ self.request }), !samples.isEmpty,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count))
+        else { return }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { buffer.floatChannelData?[0].update(from: $0.baseAddress!, count: samples.count) }
+        request.append(buffer)
+    }
+
+    func stop() {
+        let (request, task) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?) in
+            defer { self.request = nil; self.task = nil }
+            return (self.request, self.task)
+        }
+        request?.endAudio()
+        task?.cancel()
+    }
+}
+
+/// Decides how long a pause has to be before the user's turn is over, from how their words end.
+enum TurnEnd {
+    /// Seconds of silence that end the turn.
+    static func pause(after text: String) -> TimeInterval {
+        let words = text.lowercased().split(whereSeparator: { !$0.isLetter && $0 != "'" }).map(String.init)
+        guard let last = words.last else { return 1.1 }
+        if trailing.contains(last) { return 2.4 }   // "…with some", "…and um": still going
+        if words.count < 3 { return 1.1 }           // "Hey", "Okay so": could go either way
+        return 0.7                                  // sounds like a whole thought
+    }
+
+    /// Words a finished request almost never ends on.
+    private static let trailing: Set<String> = [
+        "and", "or", "but", "so", "because", "cause", "with", "without", "the", "a", "an", "of", "to", "for",
+        "from", "into", "onto", "by", "about", "like", "um", "uh", "er", "hmm", "some", "any", "my", "your",
+        "our", "their", "his", "her", "that", "which", "who", "then", "maybe", "kind", "sort", "also", "plus",
+        "more", "less", "really", "just", "very", "i", "i'm", "we", "it's", "is", "are", "was", "were", "be",
+        "can", "could", "would", "should", "will", "if", "when", "where", "than", "as", "at", "in", "on",
+        "something", "somebody", "this", "those", "these", "make", "play", "give", "find", "get", "put",
+    ]
+}
+
+/// Runs a closure at most once, from any thread.
+final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func run(_ body: () -> Void) {
+        let first = lock.withLock { () -> Bool in
+            defer { done = true }
+            return !done
+        }
+        if first { body() }
+    }
+}
+
+/// The mic and the selector's voice on one audio engine. With voice processing on, the phone
+/// cancels the selector's own voice from the mic (like a phone call), so the user can talk
+/// over it. The mic runs for the whole session; samples are kept only while capturing.
+final class VoiceAudio: @unchecked Sendable {
     private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    /// Slows or speeds speech without changing its pitch (the neural voice has no speed of its own).
+    private let stretch = AVAudioUnitTimePitch()
     private let lock = NSLock()
     private var samples: [Float] = []
-    private let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
-                                       channels: 1, interleaved: false)!
+    /// The last moment of audio, so a turn that starts by talking over the selector keeps its first word.
+    private var preroll: [Float] = []
+    private var capturing = false
+    private var speech: SpeechJob?
 
-    /// Called on the audio thread with the RMS level of each buffer.
+    private let micFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
+                                          channels: 1, interleaved: false)!
+    /// 24 kHz: the rate both OpenAI's and the on-device voice produce.
+    private let speakerFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000,
+                                              channels: 1, interleaved: false)!
+
+    /// True when echo cancellation is on, so it's safe to listen while speaking.
+    private(set) var echoCancelled = false
+    /// Called on the audio thread with the RMS level of each mic buffer.
     var onLevel: (@Sendable (Float) -> Void)?
 
     func start() throws {
         let input = engine.inputNode
+        echoCancelled = (try? input.setVoiceProcessingEnabled(true)) != nil && input.isVoiceProcessingEnabled
+        engine.attach(player)
+        engine.attach(stretch)
+        engine.connect(player, to: stretch, format: speakerFormat)
+        engine.connect(stretch, to: engine.mainMixerNode, format: speakerFormat)
+
         let format = input.outputFormat(forBus: 0)
-        guard let converter = AVAudioConverter(from: format, to: target) else {
-            throw AppError("The microphone format isn't supported.")
+        guard format.sampleRate > 0, let converter = AVAudioConverter(from: format, to: micFormat) else {
+            throw AppError("The microphone isn't available right now.")
         }
-        lock.withLock { samples.removeAll() }
         input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
             self?.process(buffer, converter: converter)
         }
@@ -89,23 +278,45 @@ final class MicRecorder: @unchecked Sendable {
     }
 
     func stop() {
+        stopSpeaking()
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        if echoCancelled { try? engine.inputNode.setVoiceProcessingEnabled(false) }
     }
 
-    /// Everything captured since `start` (or the last `reset`).
-    func take() -> [Float] {
-        lock.withLock { samples }
+    // MARK: Capture
+
+    /// Starts keeping mic audio for a turn, optionally starting with the last moment heard.
+    /// Live transcription of the turn being captured.
+    let live = LiveTranscriber()
+
+    func beginCapture(withPreroll: Bool = false) {
+        let start = lock.withLock { () -> [Float] in
+            samples = withPreroll ? preroll : []
+            capturing = true
+            return samples
+        }
+        live.append(start)
     }
 
-    func reset() {
+    /// Stops capturing and returns the turn's audio.
+    func endCapture() -> [Float] {
+        lock.withLock {
+            capturing = false
+            defer { samples.removeAll() }
+            return samples
+        }
+    }
+
+    /// Drops what's been captured so far but keeps capturing.
+    func resetCapture() {
         lock.withLock { samples.removeAll() }
     }
 
     private func process(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter) {
-        let ratio = target.sampleRate / buffer.format.sampleRate
+        let ratio = micFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
-        guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
+        guard let out = AVAudioPCMBuffer(pcmFormat: micFormat, frameCapacity: capacity) else { return }
         var supplied = false
         var error: NSError?
         converter.convert(to: out, error: &error) { _, status in
@@ -121,7 +332,174 @@ final class MicRecorder: @unchecked Sendable {
         let chunk = Array(UnsafeBufferPointer(start: data, count: Int(out.frameLength)))
         guard !chunk.isEmpty else { return }
         let rms = sqrt(chunk.reduce(0) { $0 + $1 * $1 } / Float(chunk.count))
-        lock.withLock { samples.append(contentsOf: chunk) }
+        lock.withLock {
+            if capturing {
+                samples.append(contentsOf: chunk)
+                live.append(chunk)
+            }
+            preroll.append(contentsOf: chunk)
+            if preroll.count > 9_600 { preroll.removeFirst(preroll.count - 9_600) }
+        }
         onLevel?(rms)
+    }
+
+    // MARK: Speaking
+
+    /// Plays streamed speech (24 kHz mono) through the engine as it arrives, so echo cancellation
+    /// hears it and the user can talk over it. `prebuffer` holds back that much audio first so a
+    /// network stream doesn't stutter. `produce` feeds audio to the callback it's given, which
+    /// returns false once playback was stopped. Returns false if nothing came out (so the caller
+    /// can show the reply instead); a failure after audio started just ends the line there.
+    func speakStream(prebuffer: TimeInterval,
+                     _ produce: @escaping @Sendable (@escaping @Sendable ([Float]) -> Bool) async throws -> Void) async -> Bool {
+        guard engine.isRunning else { return false }
+        let gate = PlaybackGate()
+        let frames = Int(prebuffer * speakerFormat.sampleRate)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let job = SpeechJob(continuation)
+            lock.withLock { speech = job }
+            Task.detached { [weak self] in
+                gate.setTarget(frames: frames)
+                try? await produce { [weak self] samples in
+                    guard let self, !job.isFinished else { return false }
+                    self.schedule(samples, job: job, gate: gate)
+                    return true
+                }
+                if gate.takeStart(force: true) { self?.player.play() }
+                job.synthesisEnded()
+            }
+        }
+        lock.withLock { speech = nil }
+        return gate.produced
+    }
+
+    /// Playback speed for what's spoken next (1 is as generated).
+    func setSpeed(_ speed: Float) {
+        stretch.rate = min(max(speed, 0.5), 1.5)
+    }
+
+    /// Plays audio that's already rendered (24 kHz mono), returning when it's done or stopped.
+    func play(_ samples: [Float]) async {
+        guard !samples.isEmpty, engine.isRunning else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let job = SpeechJob(continuation)
+            lock.withLock { speech = job }
+            let gate = PlaybackGate()
+            gate.setTarget(frames: 0)
+            schedule(samples, job: job, gate: gate)
+            job.synthesisEnded()
+        }
+        lock.withLock { speech = nil }
+    }
+
+    /// A soft two-note blip that says "heard you", played straight away.
+    func chime() {
+        guard engine.isRunning else { return }
+        let rate = speakerFormat.sampleRate
+        var samples: [Float] = []
+        for (frequency, seconds) in [(880.0, 0.07), (1318.5, 0.11)] {
+            let count = Int(rate * seconds)
+            for i in 0..<count {
+                let t = Double(i) / rate
+                let envelope = min(1, Double(i) / (rate * 0.008)) * pow(1 - Double(i) / Double(count), 2)
+                samples.append(Float(sin(2 * .pi * frequency * t) * envelope * 0.18))
+            }
+        }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: speakerFormat, frameCapacity: AVAudioFrameCount(samples.count))
+        else { return }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { buffer.floatChannelData?[0].update(from: $0.baseAddress!, count: samples.count) }
+        player.scheduleBuffer(buffer, completionHandler: nil)
+        if !player.isPlaying { player.play() }
+    }
+
+    private func schedule(_ samples: [Float], job: SpeechJob, gate: PlaybackGate) {
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: speakerFormat, frameCapacity: AVAudioFrameCount(samples.count))
+        else { return }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { source in
+            buffer.floatChannelData?[0].update(from: source.baseAddress!, count: samples.count)
+        }
+        job.scheduled()
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in job.played() }
+        if gate.add(frames: samples.count) { player.play() }
+    }
+
+    func stopSpeaking() {
+        let job = lock.withLock { speech }
+        player.stop()
+        job?.finish()
+    }
+}
+
+/// Holds back the start of neural playback until enough audio is queued to play straight through.
+private final class PlaybackGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var target: Int?
+    private var queued = 0
+    private var started = false
+
+    /// True once any audio was generated.
+    var produced: Bool { lock.withLock { queued > 0 } }
+
+    func setTarget(frames: Int) { lock.withLock { target = frames } }
+
+    /// Counts queued audio; true the moment playback should start.
+    func add(frames: Int) -> Bool {
+        lock.withLock {
+            queued += frames
+            guard !started, let target, queued >= target else { return false }
+            started = true
+            return true
+        }
+    }
+
+    /// True if playback hasn't started yet and there's something to play (generation is over).
+    func takeStart(force: Bool) -> Bool {
+        lock.withLock {
+            guard !started, queued > 0 else { return false }
+            started = true
+            return true
+        }
+    }
+}
+
+/// Tracks one utterance: done once synthesis has ended and every buffer has played (or it was stopped).
+private final class SpeechJob: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var pending = 0
+    private var ended = false
+
+    init(_ continuation: CheckedContinuation<Void, Never>) {
+        self.continuation = continuation
+    }
+
+    var isFinished: Bool { lock.withLock { continuation == nil } }
+
+    func scheduled() { lock.withLock { pending += 1 } }
+
+    func played() {
+        let done = lock.withLock { () -> Bool in
+            pending -= 1
+            return ended && pending <= 0
+        }
+        if done { finish() }
+    }
+
+    func synthesisEnded() {
+        let done = lock.withLock { () -> Bool in
+            ended = true
+            return pending <= 0
+        }
+        if done { finish() }
+    }
+
+    func finish() {
+        let waiting = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            defer { continuation = nil }
+            return continuation
+        }
+        waiting?.resume()
     }
 }

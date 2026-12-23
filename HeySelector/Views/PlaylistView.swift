@@ -9,7 +9,8 @@ struct PlaylistView: View {
     @Environment(MusicService.self) private var music
     @Environment(\.modelContext) private var context
     @State private var isRetrying = false
-    @State private var chat = CrateChat()
+    @State private var generator = PlaylistGenerator()
+    @State private var thread: ChatThread?
     @State private var showChat = false
     @State private var showVoice = false
     @Environment(ChatGPTAuth.self) private var auth
@@ -17,14 +18,26 @@ struct PlaylistView: View {
 
     private var entries: [PlaylistEntry] { playlist.orderedEntries }
 
-    /// Talking about this crate goes through its chat, so the thread keeps what was said.
-    private func voiceTurn(_ text: String) async -> VoiceTurn {
-        await chat.send(text, playlist: playlist, auth: auth, music: music, context: context)
-        guard let last = chat.messages.last, last.role == .selector else {
-            return VoiceTurn(say: "Sorry, I missed that.")
+    /// This crate's saved conversation.
+    private var crateThread: ChatThread {
+        thread ?? ChatThread.forCrate(playlist, in: context)
+    }
+
+    private func send(_ text: String) {
+        let thread = crateThread
+        Task {
+            await generator.send(text, in: thread, focus: playlist, auth: auth, music: music, context: context)
         }
-        guard let made = last.crate else { return VoiceTurn(say: last.text) }
-        return VoiceTurn(say: last.text) {
+    }
+
+    /// Talking about this crate goes through its chat, so the thread keeps what was said.
+    private func voiceTurn(_ heard: String, update: @escaping (VoiceUpdate) -> Void) async -> VoiceTurn {
+        guard let outcome = await generator.send(heard, in: crateThread, focus: playlist, auth: auth,
+                                                 music: music, context: context, onVoice: update) else {
+            return VoiceTurn(say: generator.error ?? "Sorry, I missed that.")
+        }
+        guard let made = outcome.made else { return VoiceTurn(say: outcome.reply) }
+        return VoiceTurn(say: VoiceTurn.announce(made)) {
             openCrate(made)
             Task { await music.play(made.orderedEntries) }
         }
@@ -91,10 +104,15 @@ struct PlaylistView: View {
             }
         }
         .fullScreenCover(isPresented: $showChat) {
-            CrateChatSheet(playlist: playlist, chat: chat) {
-                showChat = false
-                showVoice = true
-            }
+            ConversationView(title: playlist.name, thread: thread, generator: generator, autofocus: true,
+                             onClose: { showChat = false }, onSend: send,
+                             onVoice: { showChat = false; showVoice = true })
+                .background(Color.black.ignoresSafeArea())
+                .preferredColorScheme(.dark)
+                .environment(\.openCrate) { crate in
+                    showChat = false
+                    openCrate(crate)
+                }
         }
         .fullScreenCover(isPresented: $showVoice) {
             VoiceModeView(context: playlist.name, respond: voiceTurn) { showChat = true }
@@ -103,7 +121,7 @@ struct PlaylistView: View {
             // Older crates may still hold songs Apple Music didn't have.
             playlist.removeNotFound(in: context)
             try? context.save()
-            chat.seed(from: playlist)
+            if thread == nil { thread = ChatThread.forCrate(playlist, in: context) }
         }
         .task { await music.preload(entries.compactMap(\.appleMusicID)) }
     }

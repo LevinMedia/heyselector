@@ -11,6 +11,17 @@ struct ResponsesClient {
     struct FunctionCall {
         let name: String
         let arguments: String
+        /// Ties a tool's output back to this call on the next request.
+        var callID: String = ""
+
+        /// The call as an input item, to replay it alongside its output.
+        var inputItem: [String: Any] {
+            ["type": "function_call", "call_id": callID, "name": name, "arguments": arguments]
+        }
+
+        func output(_ text: String) -> [String: Any] {
+            ["type": "function_call_output", "call_id": callID, "output": text]
+        }
     }
 
     struct Output {
@@ -190,7 +201,7 @@ struct ResponsesClient {
               let name = item["name"] as? String,
               let arguments = item["arguments"] as? String
         else { return nil }
-        return FunctionCall(name: name, arguments: arguments)
+        return FunctionCall(name: name, arguments: arguments, callID: item["call_id"] as? String ?? "")
     }
 
     private static func httpFailure(status: Int, body: Data) -> Failure {

@@ -14,7 +14,7 @@ struct HeySelectorApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Theme.gold)
         }
-        .modelContainer(for: [Playlist.self, PlaylistEntry.self])
+        .modelContainer(for: [Playlist.self, PlaylistEntry.self, ChatThread.self, ChatMessage.self, MemoryNote.self])
     }
 }
 

@@ -1,41 +1,20 @@
 import SwiftUI
 
-/// The making of a crate, as a conversation: the request, the selector's read on it,
-/// visible progress, then its commentary on the picks with sources and a way in.
-struct CreationThread: View {
+/// The turn in progress: the selector's read on the request as it's written, then one line of
+/// progress (searching, picking, finding songs). Once the turn is saved, the thread shows it instead.
+struct LiveTurn: View {
     let generator: PlaylistGenerator
-    var onOpen: (Playlist) -> Void
-    var onPlay: (Playlist) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
-            if let request = generator.request {
-                HStack {
-                    Spacer(minLength: 48)
-                    Text(request)
-                        .font(.system(size: 17))
-                        .lineSpacing(4)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
-                        .background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                }
+            if !generator.understanding.isEmpty {
+                Text(generator.understanding)
+                    .modifier(Prose())
+                    .animation(.default, value: generator.understanding)
             }
-
-            if let reply = generator.reply {
-                Text(reply).modifier(Prose())
-            } else {
-                if !generator.understanding.isEmpty {
-                    Text(generator.understanding)
-                        .modifier(Prose())
-                        .animation(.default, value: generator.understanding)
-                }
-                if let log = generator.result?.workLog {
-                    WorkLogView(log: log)
-                } else if generator.result == nil && generator.error == nil {
-                    StatusTicker(title: currentStepTitle, stepKey: generator.stage.rawValue)
-                }
+            if generator.isRunning {
+                StatusTicker(title: currentStepTitle, stepKey: generator.stage.rawValue)
             }
-
             if let error = generator.error {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(error).foregroundStyle(.red)
@@ -43,10 +22,6 @@ struct CreationThread: View {
                         Link("Manage usage", destination: ChatGPTAuth.usageURL)
                     }
                 }
-            }
-
-            if let playlist = generator.result {
-                result(playlist)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -56,41 +31,12 @@ struct CreationThread: View {
     private var currentStepTitle: String {
         switch generator.stage {
         case .understanding, .searching:
-            generator.searched ? "Searching the web" : "Researching"
+            generator.searched ? "Searching the web" : "Thinking"
         case .picking:
             "Picking tracks"
         case .matching, .done:
             "Finding them in Apple Music (\(generator.matched.done) of \(generator.matched.total))"
         }
-    }
-
-    private func result(_ playlist: Playlist) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            StreamingText(text: playlist.selectorMessage)
-            if !playlist.sources.isEmpty {
-                SourceLinks(sources: playlist.sources)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(playlist.name).font(.headline)
-                Text("\(playlist.orderedEntries.count) songs")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            // One action: start the crate and go to it.
-            Button {
-                onPlay(playlist)
-                onOpen(playlist)
-            } label: {
-                Label("Play", systemImage: "play.fill")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity, minHeight: 50)
-            }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .tint(.white)
-            .foregroundStyle(.black)
-        }
-
     }
 }
 

@@ -203,6 +203,7 @@
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
 				INFOPLIST_KEY_NSAppleMusicUsageDescription = "HeySelector finds the songs you ask for in Apple Music and plays them.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "HeySelector listens when you talk to it. Your voice is transcribed on your iPhone and the audio never leaves it.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "While voice gets ready the first time, HeySelector uses your iPhone's on-device speech recognition. Your voice stays on your iPhone.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -237,6 +238,7 @@
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
 				INFOPLIST_KEY_NSAppleMusicUsageDescription = "HeySelector finds the songs you ask for in Apple Music and plays them.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "HeySelector listens when you talk to it. Your voice is transcribed on your iPhone and the audio never leaves it.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "While voice gets ready the first time, HeySelector uses your iPhone's on-device speech recognition. Your voice stays on your iPhone.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;

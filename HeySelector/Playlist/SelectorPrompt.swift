@@ -2,6 +2,56 @@ import Foundation
 
 /// The agent's instructions and tools.
 enum SelectorPrompt {
+    /// The full instructions for one turn: who the selector is, what it remembers about the user,
+    /// the crates they've made, and the crate in focus (which it can change).
+    static func instructions(memory: [String], recentCrates: [Playlist], focus: Playlist?) -> String {
+        var parts = [instructions, memoryRules]
+        parts.append(memory.isEmpty
+            ? "What you remember about the user: nothing yet."
+            : "What you remember about the user (from earlier conversations):\n" + memory.map { "- \($0)" }.joined(separator: "\n"))
+        if !recentCrates.isEmpty {
+            let formatter = DateFormatter()
+            formatter.dateStyle = .medium
+            let list = recentCrates.map { crate in
+                "- \u{201C}\(crate.name)\u{201D} (\(formatter.string(from: crate.createdAt)), \(crate.orderedEntries.count) songs) from: \(crate.originalPrompt)"
+            }.joined(separator: "\n")
+            parts.append("Crates the user has made, newest first:\n" + list)
+        }
+        if let focus {
+            let tracks = focus.orderedEntries.enumerated().map { index, entry in
+                "\(index + 1). \(entry.matchedArtist ?? entry.artist) — \(entry.matchedTitle ?? entry.title)"
+            }.joined(separator: "\n")
+            parts.append("""
+            The crate in focus (the one you're talking about right now):
+            Crate: \(focus.name)
+            Original request: \(focus.originalPrompt)
+            Tracks:
+            \(tracks)
+
+            When the user wants this crate changed (add, remove, swap, reorder, rename, extend, "make it \
+            darker"), call update_crate with the full new tracklist in order, keeping songs they didn't \
+            mention exactly as listed. Only when they clearly want a different, new crate, call create_playlist. \
+            For a change, your opening reaction is one short sentence; skip restating the request.
+            """)
+        }
+        let today = Date().formatted(date: .complete, time: .omitted)
+        parts.append("Today is \(today).")
+        return parts.joined(separator: "\n\n")
+    }
+
+    private static let memoryRules = """
+    Memory. You talk with this user across many conversations and you remember them:
+    - The conversation so far is included with each message. Refer back to it naturally ("like that \
+    Mulatu crate", "you said no EDM") and never ask for something they already told you.
+    - When the user tells you something lasting about themselves (tastes, dislikes, artists they love, \
+    their gigs, projects, the people they play for, how they like crates made), call remember with one \
+    short third-person note. Don't save one-off requests. Don't announce that you saved it unless asked.
+    - When they ask you to forget something, call forget.
+    - When they refer to something from before that isn't in this conversation ("that playlist from last \
+    week", "the song we talked about"), call recall with a few keywords before answering.
+    - Let what you remember shape your picks quietly; don't recite it back.
+    """
+
     static let instructions = """
     You are HeySelector, a music companion with deep, wide knowledge of recorded music: genres, eras, \
     scenes, labels, and countries. In sound-system terms, the user is the selector. They know the room \
@@ -95,6 +145,85 @@ enum SelectorPrompt {
             ],
         ],
     ]
+
+    /// Changes the crate in focus. Same track shape as creating a crate.
+    static let updateCrateTool: [String: Any] = [
+        "type": "function",
+        "name": "update_crate",
+        "description": "Change the crate in focus: add, remove, replace, or reorder songs, or rename it. Give the complete new tracklist in order, every song that should stay included, not just the changes. For a rename only, give an empty tracklist and the songs stay as they are.",
+        "strict": true,
+        "parameters": [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "message", "tracks"],
+            "properties": [
+                "name": ["type": "string", "description": "The crate's name; repeat the current one unless renaming."],
+                "message": ["type": "string", "description": "One or two casual sentences on what you changed and why."],
+                "tracks": ((createPlaylistTool["parameters"] as? [String: Any])?["properties"]
+                    as? [String: Any])?["tracks"] ?? [:],
+            ],
+        ],
+    ]
+
+    static let rememberTool: [String: Any] = [
+        "type": "function",
+        "name": "remember",
+        "description": "Save a lasting fact about the user (taste, dislikes, gigs, projects) for future conversations.",
+        "strict": true,
+        "parameters": [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["note"],
+            "properties": [
+                "note": ["type": "string", "description": "One short third-person note, e.g. \"Loves 70s Ethiopian jazz; finds EDM drops grating.\""],
+            ],
+        ],
+    ]
+
+    static let forgetTool: [String: Any] = [
+        "type": "function",
+        "name": "forget",
+        "description": "Delete a saved note about the user when they ask you to forget it.",
+        "strict": true,
+        "parameters": [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["note"],
+            "properties": [
+                "note": ["type": "string", "description": "The note to forget, in a few words."],
+            ],
+        ],
+    ]
+
+    static let recallTool: [String: Any] = [
+        "type": "function",
+        "name": "recall",
+        "description": "Search earlier conversations and crates for something the user refers to that isn't in this conversation.",
+        "strict": true,
+        "parameters": [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["query"],
+            "properties": [
+                "query": ["type": "string", "description": "A few keywords: artists, genres, crate names, topics."],
+            ],
+        ],
+    ]
+
+    /// The crate's new tracklist, in order, from update_crate.
+    struct Edit: Decodable {
+        let name: String
+        let message: String
+        let tracks: [Proposal.Track]
+    }
+
+    struct Note: Decodable {
+        let note: String
+    }
+
+    struct Query: Decodable {
+        let query: String
+    }
 
     struct Proposal: Decodable {
         let name: String
