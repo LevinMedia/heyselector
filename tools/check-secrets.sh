@@ -23,9 +23,11 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 LOCAL_CONFIG="Config/Signing.local.xcconfig"
-# The domain must start with a letter, so retina asset names like icon@2x.png
-# (which Xcode writes into Assets.xcassets/*/Contents.json) don't match.
-EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
+EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
+# Retina asset names like icon@2x.png (which Xcode writes into
+# Assets.xcassets/*/Contents.json) look like emails; skip matches whose
+# "domain" is a scale suffix. Digit-led domains like 163.com still match.
+SCALE_SUFFIX_RE='@[0-9]+(\.[0-9]+)?x\.'
 ALLOWED_EMAIL_RE='(noreply|no-reply)|@(users\.)?noreply\.github\.com$|@example\.(com|org)$'
 TEAM_RE='(DEVELOPMENT_TEAM|DevelopmentTeam)[[:space:]]*=[[:space:]]*[^;[:space:]]*'
 ALLOWED_TEAM_VALUE_RE='^("")?$|^"?\$\([A-Za-z0-9_]+\)"?$|^"?YOUR_TEAM_ID"?$'
@@ -60,6 +62,7 @@ check_text() {
 
   while IFS= read -r match; do
     [ -n "$match" ] || continue
+    printf '%s' "$match" | grep -Eq "$SCALE_SUFFIX_RE" && continue
     if ! printf '%s' "$match" | grep -Eiq "$ALLOWED_EMAIL_RE"; then
       fail "$label: email address '$match' is not a noreply address."
     fi
