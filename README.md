@@ -2,6 +2,27 @@
 
 Native SwiftUI app: connect ChatGPT, connect Apple Music, type a request, get a playlist matched in Apple Music, and play it in the app.
 
+## Local setup (signing)
+
+Your Apple Developer Team ID stays out of git. Signing reads it from a git-ignored local xcconfig:
+
+1. Copy the template and add your team (Team ID is under **Membership details** at https://developer.apple.com/account):
+
+   ```sh
+   cp Config/Signing.local.xcconfig.example Config/Signing.local.xcconfig
+   # edit it: replace YOUR_TEAM_ID with your Team ID
+   ```
+
+   `Config/Signing.xcconfig` (committed) includes this file if it exists; both targets pick the team up from there. Simulator builds work without it.
+2. Turn on the guard hook, which blocks commits containing a real `DEVELOPMENT_TEAM` value or a non-noreply email address:
+
+   ```sh
+   git config core.hooksPath .githooks
+   ```
+
+   Run it by hand with `tools/check-secrets.sh` (staged changes), `--tree` (all tracked files) or `--range A..B` (commits). CI runs it on every pull request.
+3. **Don't pick a team in Xcode's Signing & Capabilities tab.** Xcode writes it into `project.pbxproj`, where it overrides the xcconfig and would be committed. If that happens, the hook will refuse the commit; discard the `project.pbxproj` change instead.
+
 ## One-time setup in your Apple developer account
 
 1. **Accept the latest Program License Agreement.** Sign in at https://developer.apple.com/account and accept the agreement banner. Xcode can't create provisioning profiles until you do.

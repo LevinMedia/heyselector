@@ -1,0 +1,17 @@
+// Signing settings shared by every target and configuration.
+//
+// Your Apple Developer Team ID is personal, so it never goes in git.
+// Put it in Config/Signing.local.xcconfig (git-ignored):
+//
+//   cp Config/Signing.local.xcconfig.example Config/Signing.local.xcconfig
+//
+// then set DEVELOPMENT_TEAM there. Without that file the build still works
+// for the simulator; device builds need a team.
+//
+// Don't set a team in Xcode's Signing & Capabilities tab: Xcode writes it
+// into project.pbxproj, where it overrides this file and would be committed.
+// tools/check-secrets.sh (run by the pre-commit hook) rejects that.
+
+DEVELOPMENT_TEAM =
+
+#include? "Signing.local.xcconfig"
