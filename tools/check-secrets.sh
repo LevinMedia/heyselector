@@ -23,7 +23,9 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 LOCAL_CONFIG="Config/Signing.local.xcconfig"
-EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
+# The domain must start with a letter, so retina asset names like icon@2x.png
+# (which Xcode writes into Assets.xcassets/*/Contents.json) don't match.
+EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
 ALLOWED_EMAIL_RE='(noreply|no-reply)|@(users\.)?noreply\.github\.com$|@example\.(com|org)$'
 TEAM_RE='(DEVELOPMENT_TEAM|DevelopmentTeam)[[:space:]]*=[[:space:]]*[^;[:space:]]*'
 ALLOWED_TEAM_VALUE_RE='^("")?$|^"?\$\([A-Za-z0-9_]+\)"?$|^"?YOUR_TEAM_ID"?$'
@@ -36,7 +38,7 @@ fail() {
 
 local_team=""
 if [ -f "$LOCAL_CONFIG" ]; then
-  local_team=$(sed -n 's/^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*=[[:space:]]*\([A-Za-z0-9]*\).*/\1/p' "$LOCAL_CONFIG" | tail -n 1)
+  local_team=$(sed -n 's/^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*=[[:space:]]*"\{0,1\}\([A-Za-z0-9]*\).*/\1/p' "$LOCAL_CONFIG" | tail -n 1)
   [ "$local_team" = "YOUR_TEAM_ID" ] && local_team=""
 fi
 
