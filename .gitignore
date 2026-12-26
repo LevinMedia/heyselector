@@ -4,3 +4,6 @@ DerivedData/
 xcuserdata/
 *.xcuserstate
 .DS_Store
+
+# Local signing (holds your Apple Team ID; see Config/Signing.xcconfig)
+Config/Signing.local.xcconfig
