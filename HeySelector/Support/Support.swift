@@ -124,3 +124,24 @@ enum Keychain {
         SecItemDelete(query as CFDictionary)
     }
 }
+
+/// Voice-mode diagnostics, printed to the console in Debug builds only (never words or audio).
+func voiceLog(_ message: @autoclosure () -> String) {
+    #if DEBUG
+    debugLine("[voice] \(message())")
+    #endif
+}
+
+/// Timing for a chat turn (requests, searches, tool calls, matching), printed in Debug builds only.
+func turnLog(_ message: @autoclosure () -> String) {
+    #if DEBUG
+    debugLine("[turn] \(message())")
+    #endif
+}
+
+/// Writes a line to standard error, which isn't buffered, so the last lines before a crash or a
+/// relaunch still reach the console.
+private func debugLine(_ line: String) {
+    let time = Date().formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute().second().secondFraction(.fractional(2)))
+    FileHandle.standardError.write(Data(("\(time) \(line)\n").utf8))
+}

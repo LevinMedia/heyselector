@@ -4,15 +4,41 @@ import SwiftUI
 @main
 struct HeySelectorApp: App {
     @State private var auth = ChatGPTAuth()
-    @State private var music = MusicService()
+    @State private var music: MusicService
+    /// "Hey Selector" standby, which listens only while music plays and the app is on screen.
+    @State private var wake: WakeWordController
+    @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        #if DEBUG
+        // Debug builds launched with -HSResetData start with an empty database (crates, chats,
+        // memory). Sign-ins, keys, settings and downloaded models are kept.
+        if ProcessInfo.processInfo.arguments.contains("-HSResetData") {
+            let folder = URL.applicationSupportDirectory
+            for name in ["default.store", "default.store-shm", "default.store-wal"] {
+                let file = folder.appending(path: name)
+                if (try? FileManager.default.removeItem(at: file)) != nil { voiceLog("reset: deleted \(name)") }
+            }
+        }
+        #endif
+        let music = MusicService()
+        _music = State(initialValue: music)
+        _wake = State(initialValue: WakeWordController(music: music))
+    }
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environment(auth)
                 .environment(music)
+                .environment(wake)
                 .preferredColorScheme(.dark)
                 .tint(Theme.gold)
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    // Only leaving for the background stands voice down. Inactive (a banner, Control
+                    // Center, the app switcher peeking) is still on screen.
+                    wake.setSceneActive(phase != .background)
+                }
         }
         .modelContainer(for: [Playlist.self, PlaylistEntry.self, ChatThread.self, ChatMessage.self, MemoryNote.self])
     }
@@ -47,18 +73,44 @@ enum Theme {
 struct RootView: View {
     @Environment(ChatGPTAuth.self) private var auth
     @Environment(MusicService.self) private var music
+    @Environment(WakeWordController.self) private var wake
     @Environment(\.openURL) private var openURL
     @AppStorage("onboardingComplete") private var onboardingComplete = false
 
     var body: some View {
         @Bindable var auth = auth
         Group {
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-HSHandsFreeDemo") {
+                HandsFreeDemo()
+            } else if ProcessInfo.processInfo.arguments.contains("-HSForceHome") {
+                HomeView()
+            } else if ProcessInfo.processInfo.arguments.contains("-HSTypingDemo") {
+                // The home composer on its own, to check typing renders.
+                TypingDemo()
+            } else if ProcessInfo.processInfo.arguments.contains("-HSComposerDemo") {
+                // The composer while voice is live, without a microphone or a crate.
+                VStack {
+                    Spacer()
+                    ChatLauncher(placeholder: "Ask HeySelector", onOpen: {}, onVoice: {})
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                }
+                .background(Theme.background)
+                .onAppear { wake.debugPretendLive() }
+            } else if onboardingComplete && auth.credentials != nil && music.isAuthorized {
+                HomeView()
+            } else {
+                OnboardingView { onboardingComplete = true }
+            }
+            #else
             // Once set up, stay on home even if the ChatGPT session lapses; home offers Reconnect.
             if onboardingComplete && auth.credentials != nil && music.isAuthorized {
                 HomeView()
             } else {
                 OnboardingView { onboardingComplete = true }
             }
+            #endif
         }
         .task {
             await music.refresh()
@@ -72,3 +124,17 @@ struct RootView: View {
         }
     }
 }
+
+#if DEBUG
+private struct TypingDemo: View {
+    @State private var text = ProcessInfo.processInfo.arguments.contains("-HSTypingEmpty") ? "" : "Something for a rainy drive"
+    var body: some View {
+        VStack {
+            Spacer()
+            Composer(text: $text, placeholder: "Ask HeySelector", autofocus: true, onSend: {}, onVoice: {})
+                .padding(.horizontal, 16)
+        }
+        .background(Theme.background)
+    }
+}
+#endif

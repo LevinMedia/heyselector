@@ -37,7 +37,12 @@ struct ResponsesClient {
         case searching             // a web search started
         case searched(String)      // a web search finished, with its query
         case callingTool(String)   // the model started a function call (its name)
+        case toolArguments(String) // the function call's arguments so far (partial JSON)
+        case thinking(String)      // the model's reasoning summary so far (this part)
     }
+
+    /// Set once the plan route rejects reasoning summaries, so later requests don't ask again.
+    @MainActor static var summariesUnsupported = false
 
     /// The hosted web search tool. The plan route allows it depending on model and account policy.
     static let webSearchTool: [String: Any] = ["type": "web_search"]
@@ -53,6 +58,13 @@ struct ResponsesClient {
             case .http(_, let code, _), .failed(let code, _): code
             default: nil
             }
+        }
+
+        /// A 400 about the reasoning settings: this model or plan doesn't take reasoning summaries.
+        var rejectsSummaries: Bool {
+            guard case .http(let status, let code, let message) = self, status == 400 else { return false }
+            let text = (message + " " + (code ?? "")).lowercased()
+            return text.contains("reasoning") || text.contains("summary")
         }
 
         var isUsageLimit: Bool {
@@ -101,6 +113,21 @@ struct ResponsesClient {
 
     func create(model: String, instructions: String, input: [[String: Any]], tools: [[String: Any]],
                 onEvent: (Event) -> Void = { _ in }) async throws -> Output {
+        let summaries = await !Self.summariesUnsupported
+        do {
+            return try await create(model: model, instructions: instructions, input: input, tools: tools,
+                                    summaries: summaries, onEvent: onEvent)
+        } catch let failure as Failure where summaries && failure.rejectsSummaries {
+            // The model or plan doesn't take reasoning summaries: carry on without them.
+            turnLog("reasoning summaries rejected; retrying without")
+            await MainActor.run { Self.summariesUnsupported = true }
+            return try await create(model: model, instructions: instructions, input: input, tools: tools,
+                                    summaries: false, onEvent: onEvent)
+        }
+    }
+
+    private func create(model: String, instructions: String, input: [[String: Any]], tools: [[String: Any]],
+                        summaries: Bool, onEvent: (Event) -> Void) async throws -> Output {
         let token = try await auth.validAccessToken()
         var request = URLRequest(url: URL(string: "\(ChatGPTAuth.resource)/responses")!)
         request.httpMethod = "POST"
@@ -108,17 +135,27 @@ struct ResponsesClient {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
+        var body: [String: Any] = [
             "model": model,
             "instructions": instructions,
             "input": input,
             "tools": tools,
             "store": false,
             "stream": true,
-        ])
+        ]
+        // Short summaries of what the model is thinking about, shown while it works.
+        if summaries { body["reasoning"] = ["summary": "auto"] }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
+        let sent = Date()
+        func at() -> String { String(format: "%5.1fs", Date().timeIntervalSince(sent)) }
+        turnLog("request: \(model), \(input.count) input items, tools \(tools.compactMap { $0["name"] as? String ?? $0["type"] as? String })")
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        turnLog("\(at()) HTTP \(status)")
+        var sawText = false
+        var arguments = ""
+        var thought = ""
         guard status == 200 else {
             var body = Data()
             for try await byte in bytes { body.append(byte) }
@@ -139,15 +176,33 @@ struct ResponsesClient {
 
             switch type {
             case "response.output_text.delta":
+                if !sawText { sawText = true; turnLog("\(at()) first text") }
                 output.text += event["delta"] as? String ?? ""
                 onEvent(.text(output.text))
             case "response.web_search_call.in_progress", "response.web_search_call.searching":
                 onEvent(.searching)
             case "response.output_item.added":
+                if let item = event["item"] as? [String: Any] {
+                    turnLog("\(at()) started \(item["type"] as? String ?? "?") \(item["name"] as? String ?? "")")
+                }
                 if let item = event["item"] as? [String: Any], item["type"] as? String == "function_call" {
+                    arguments = ""
                     onEvent(.callingTool(item["name"] as? String ?? ""))
                 }
+            case "response.reasoning_summary_part.added":
+                thought = ""
+            case "response.reasoning_summary_text.delta":
+                thought += event["delta"] as? String ?? ""
+                onEvent(.thinking(thought))
+            case "response.function_call_arguments.delta":
+                arguments += event["delta"] as? String ?? ""
+                onEvent(.toolArguments(arguments))
             case "response.output_item.done":
+                if let item = event["item"] as? [String: Any] {
+                    let detail = ((item["action"] as? [String: Any])?["query"] as? String).map { "\"\($0)\"" }
+                        ?? (item["arguments"] as? String).map { "\($0.count) chars of arguments" } ?? ""
+                    turnLog("\(at()) finished \(item["type"] as? String ?? "?") \(item["name"] as? String ?? "") \(detail)")
+                }
                 if let call = Self.functionCall(from: event["item"]) { output.calls.append(call) }
                 if let item = event["item"] as? [String: Any], item["type"] as? String == "web_search_call" {
                     let action = item["action"] as? [String: Any]
@@ -155,6 +210,9 @@ struct ResponsesClient {
                 }
             case "response.completed":
                 completed = true
+                let usage = (event["response"] as? [String: Any])?["usage"] as? [String: Any]
+                let reasoning = (usage?["output_tokens_details"] as? [String: Any])?["reasoning_tokens"] ?? "?"
+                turnLog("\(at()) completed: output tokens \(usage?["output_tokens"] ?? "?"), reasoning tokens \(reasoning), input tokens \(usage?["input_tokens"] ?? "?")")
                 if let items = (event["response"] as? [String: Any])?["output"] as? [Any] {
                     if output.calls.isEmpty { output.calls = items.compactMap(Self.functionCall(from:)) }
                     output.citations = Self.citations(in: items)

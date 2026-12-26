@@ -47,7 +47,11 @@ private struct ComposerSurface: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular.interactive(), in: shape)
+            // The glass sits behind the content as its own layer. Applied to the content itself, it
+            // takes the text field in with it, and on iOS 27 the typed text and placeholder vanish.
+            content.background {
+                Color.clear.glassEffect(.regular, in: shape)
+            }
         } else {
             content
                 .background(.ultraThinMaterial, in: shape)
@@ -70,6 +74,8 @@ struct Composer: View {
     var onFocusChange: (Bool) -> Void = { _ in }
 
     @FocusState private var focused: Bool
+    @Environment(WakeWordController.self) private var wake: WakeWordController?
+    private var voiceLive: Bool { wake?.voiceLive ?? false }
 
     private var hasText: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var expanded: Bool { focused || hasText }
@@ -78,7 +84,18 @@ struct Composer: View {
         VStack(alignment: .leading, spacing: 10) {
             // The field stays in the same spot in both states so it keeps focus.
             HStack(spacing: 8) {
-                TextField(placeholder, text: $text, axis: .vertical)
+                // Colours set outright: on iOS 26's glass the field otherwise drew its text dark on dark.
+                TextField(text: $text, prompt: Text(voiceLive ? "" : placeholder).foregroundStyle(.white.opacity(0.45)),
+                          axis: .vertical) {
+                    Text(placeholder)
+                }
+                    // While voice is live, the empty field says so instead of "Ask HeySelector".
+                    .overlay(alignment: .leading) {
+                        if voiceLive && text.isEmpty && !focused {
+                            ListeningTicker().allowsHitTesting(false)
+                        }
+                    }
+                    .foregroundStyle(.white)
                     .lineLimit(1...6)
                     .focused($focused)
                     .submitLabel(.send)
@@ -101,6 +118,7 @@ struct Composer: View {
         .frame(minHeight: 58)
         .buttonStyle(.plain)
         .modifier(ComposerSurface(cornerRadius: expanded ? 26 : 29))
+        .modifier(ListeningAura(cornerRadius: expanded ? 26 : 29))
         .animation(.snappy(duration: 0.22), value: expanded)
         .animation(.snappy(duration: 0.2), value: hasText)
         .onAppear { if autofocus { focused = true } }
@@ -123,7 +141,7 @@ struct Composer: View {
             }
             .accessibilityLabel("Send")
         } else {
-            VoiceButton {
+            VoiceControls {
                 focused = false
                 onVoice()
             }
@@ -134,6 +152,34 @@ struct Composer: View {
         guard hasText, !isBusy else { return }
         focused = false
         onSend()
+    }
+}
+
+/// The composer's voice controls. Normally the pink button opens voice mode. While voice is live
+/// (after a hand-off), an X to its left leaves voice, and the pink button returns to the now-playing view.
+private struct VoiceControls: View {
+    var onVoice: () -> Void
+    @Environment(WakeWordController.self) private var wake: WakeWordController?
+
+    var body: some View {
+        if let wake, wake.voiceLive {
+            HStack(spacing: 8) {
+                Button { wake.endVoiceLive() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .bold))
+                        .frame(width: 42, height: 42)
+                        .background(Color(white: 0.2), in: Circle())
+                        .foregroundStyle(.white)
+                }
+                .accessibilityLabel("End voice")
+                // Talk now, like saying "Hey Selector", wherever you are.
+                VoiceButton { wake.talkNow() }
+                    .accessibilityLabel("Talk now")
+            }
+            .transition(.opacity)
+        } else {
+            VoiceButton(action: onVoice)
+        }
     }
 }
 
@@ -157,19 +203,26 @@ struct ChatLauncher: View {
     var placeholder: String
     var onOpen: () -> Void
     var onVoice: () -> Void
+    @Environment(WakeWordController.self) private var wake: WakeWordController?
 
     var body: some View {
         HStack(spacing: 8) {
             Button(action: onOpen) {
-                Text(placeholder)
-                    .font(.system(size: 17))
-                    .foregroundStyle(.white.opacity(0.45))
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
+                Group {
+                    if wake?.voiceLive ?? false {
+                        ListeningTicker()
+                    } else {
+                        Text(placeholder)
+                            .font(.system(size: 17))
+                            .foregroundStyle(.white.opacity(0.45))
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
             .accessibilityLabel("Open conversation")
-            VoiceButton(action: onVoice)
+            VoiceControls(onVoice: onVoice)
         }
         .padding(.leading, 20)
         .padding(.trailing, 7)
@@ -177,6 +230,58 @@ struct ChatLauncher: View {
         .frame(minHeight: 58)
         .buttonStyle(.plain)
         .modifier(ComposerSurface(cornerRadius: 29))
+        .modifier(ListeningAura(cornerRadius: 29))
+    }
+}
+
+/// A glow around the composer while "Hey Selector" is listening: it breathes while standing by
+/// and brightens once it hears the wake phrase, so the input box is visibly where voice lives.
+private struct ListeningAura: ViewModifier {
+    var cornerRadius: CGFloat
+    @Environment(WakeWordController.self) private var wake: WakeWordController?
+
+    func body(content: Content) -> some View {
+        let active = wake?.isActive ?? false
+        let heard = wake?.session?.handedToSelector ?? false
+        content
+            .background {
+                if active { AuraRing(cornerRadius: cornerRadius, heard: heard, beat: wake?.beat ?? 0, glow: true).transition(.opacity) }
+            }
+            .overlay {
+                if active { AuraRing(cornerRadius: cornerRadius, heard: heard, beat: wake?.beat ?? 0, glow: false).transition(.opacity) }
+            }
+            .animation(.easeInOut(duration: 0.5), value: active)
+            .accessibilityHint(active ? "Listening for \u{201C}Hey Selector\u{201D}" : "")
+    }
+}
+
+private struct AuraRing: View {
+    var cornerRadius: CGFloat
+    var heard: Bool
+    /// The music's pulse as the mic hears it, 0...1.
+    var beat: Double
+    /// The soft outer glow (behind the composer) or the crisp ring on its edge.
+    var glow: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            // One slow breath every 2.6 s; the colours drift round once every 9 s.
+            let breath = 0.5 + 0.5 * sin(t * 2 * .pi / 2.6)
+            let colors = AngularGradient(colors: [Theme.violet, Theme.pink, Theme.gold, Theme.pink, Theme.violet],
+                                         center: .center, angle: .degrees(t * 40))
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            if glow {
+                shape.stroke(colors, lineWidth: heard ? 10 : 7 + 6 * beat)
+                    .blur(radius: heard ? 18 : 14)
+                    .opacity(heard ? 0.95 : 0.25 + 0.25 * breath + 0.5 * beat)
+            } else {
+                shape.strokeBorder(colors, lineWidth: 1.5)
+                    .opacity(heard ? 1 : 0.45 + 0.25 * breath + 0.3 * beat)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
@@ -223,6 +328,8 @@ struct VoiceModeView: View {
     var onKeyboard: () -> Void
     @State private var session: VoiceSession
     @Environment(\.dismiss) private var dismiss
+    /// "Hey Selector" standby hands over the mic while voice mode is open.
+    @Environment(WakeWordController.self) private var wake: WakeWordController?
 
     init(context: String, respond: @escaping (String, @escaping (VoiceUpdate) -> Void) async -> VoiceTurn,
          onKeyboard: @escaping () -> Void) {
@@ -232,122 +339,108 @@ struct VoiceModeView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            VStack(spacing: 28) {
-                Text(context)
-                    .font(.footnote.weight(.semibold))
-                    .textCase(.uppercase)
-                    .kerning(1.5)
-                    .foregroundStyle(.white.opacity(0.5))
-                    .padding(.top, 24)
-                Spacer()
-                orb
-                    .onTapGesture { session.interrupt() }
-                VStack(spacing: 12) {
-                    Text(status).font(.title2.weight(.semibold))
-                    if !session.heard.isEmpty {
-                        Text("\u{201C}\(session.heard)\u{201D}")
-                            .font(.body)
-                            .foregroundStyle(.white.opacity(0.6))
-                            .multilineTextAlignment(.center)
-                            .lineLimit(3)
-                    }
-                    // The voice couldn't speak (no fallback to another voice): show the reply instead.
-                    if let problem = session.voiceProblem {
-                        if !session.reply.isEmpty {
-                            Text(session.reply)
-                                .font(.body)
-                                .multilineTextAlignment(.center)
-                                .lineLimit(6)
-                        }
-                        Label(problem, systemImage: "speaker.slash")
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                            .multilineTextAlignment(.center)
-                    }
-                    if case .failed(let message) = session.phase {
-                        Text(message)
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.6))
-                            .multilineTextAlignment(.center)
-                    }
-                }
-                .frame(minHeight: 120, alignment: .top)
-                Spacer()
-                HStack(spacing: 40) {
-                    VoiceControl(systemName: "keyboard", label: "Type instead") {
-                        session.stop()
-                        dismiss()
-                        onKeyboard()
-                    }
-                    VoiceControl(systemName: "xmark", label: "End voice", prominent: true) {
-                        session.stop()
-                        dismiss()
-                    }
-                }
-                .padding(.bottom, 24)
-            }
-            .padding(.horizontal, 24)
-        }
-        .foregroundStyle(.white)
-        .preferredColorScheme(.dark)
+        HandsFreeView(state: state, spectrum: { session.spectrum() }, onTapMeter: { session.interrupt() },
+                      onToggleMute: { session.toggleMute() },
+                      onType: {
+                          session.stop()
+                          close(then: onKeyboard)
+                      },
+                      onEnd: {
+                          session.stop()
+                          close()
+                      })
+        // In and out by a dip: up from black when it opens, down to black before it goes.
+        .opacity(shown && !(wake?.voiceDipping ?? false) ? 1 : 0)
+        .animation(.easeInOut(duration: 0.3), value: wake?.voiceDipping ?? false)
+        .background(Color.black.ignoresSafeArea())
+        .onAppear { withAnimation(.easeOut(duration: 0.32).delay(0.05)) { shown = true } }
+        .onAppear { wake?.tapVoiceOpened() }
         .task { await session.start() }
-        .onDisappear { session.stop() }
+        .onDisappear {
+            session.stop()
+            // Standby can have the mic back once the closing chime has rung out.
+            Task { @MainActor in
+                await session.released()
+                wake?.tapVoiceClosed()
+            }
+        }
         // A turn that hands off (playing a new crate), or a long silence, closes voice.
         .onChange(of: session.isOver) { _, done in
-            if done { dismiss() }
+            // A hand-off has already swapped this screen for the now-playing view.
+            if done && wake?.voiceRequest != nil && !(wake?.voiceDipping ?? false) { close() }
         }
     }
 
-    private var status: String {
-        switch session.phase {
-        case .preparing(let fraction?): "Getting voice ready… \(Int(fraction * 100))%"
-        case .preparing: "Getting voice ready…"
-        case .listening: "Listening…"
-        case .transcribing: "Got it…"
-        case .thinking: "Thinking…"
-        case .speaking: "Speaking"
-        case .failed: "Voice stopped"
+    @State private var shown = false
+
+    /// Dips to black, then goes; the screen underneath fades back up.
+    private func close(then after: @escaping () -> Void = {}) {
+        withAnimation(.easeIn(duration: 0.24)) { shown = false } completion: {
+            if let wake { wake.closeVoiceMode() } else { dismiss() }
+            after()
         }
     }
 
-    private var orb: some View {
-        TimelineView(.animation) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            let scale: Double = switch session.phase {
-            case .listening: 1 + session.level * 0.35 + 0.02 * sin(t * 2)
-            case .speaking: 1 + 0.07 * sin(t * 7) + 0.04 * sin(t * 11.3)
-            case .thinking, .transcribing: 1 + 0.05 * sin(t * 3)
-            default: 0.9 + 0.02 * sin(t * 1.5)
-            }
-            Circle()
-                .fill(Theme.pink)
-                .frame(width: 180, height: 180)
-                .scaleEffect(scale)
-                .opacity(session.phase == .listening || session.phase == .speaking ? 1 : 0.6)
-                .shadow(color: Theme.pink.opacity(0.6), radius: 40)
-                .animation(.easeOut(duration: 0.12), value: session.level)
-        }
-        .accessibilityLabel(status)
-        .accessibilityHint("Tap to skip the reply or finish talking")
-    }
+    private var state: HandsFreeState { session.handsFreeState }
 }
 
-private struct VoiceControl: View {
-    let systemName: String
-    let label: String
-    var prominent = false
-    let action: () -> Void
+/// The composer's placeholder while voice is live: a dot that pulses with the music and
+/// "Listening", taking turns with things to try saying, shuffled, forever.
+struct ListeningTicker: View {
+    @Environment(WakeWordController.self) private var wake: WakeWordController?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showingPrompt = false
+    @State private var prompt = ""
+    @State private var bag: [String] = []
+
+    private static let prompts = [
+        "Hey Selector, skip this one", "Hey Selector, start this over", "Hey Selector, something darker",
+        "Hey Selector, play the last track", "Hey Selector, more like this", "Hey Selector, slow it down",
+        "Hey Selector, next", "Hey Selector, something to dance to",
+    ]
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 22, weight: .semibold))
-                .frame(width: 64, height: 64)
-                .background(prominent ? Color.white : Color(white: 0.16), in: Circle())
-                .foregroundStyle(prominent ? .black : .white)
+        let listening = wake?.isActive ?? false
+        ZStack(alignment: .leading) {
+            if showingPrompt && listening {
+                Text("\u{201C}\(prompt)\u{201D}")
+                    .foregroundStyle(.white.opacity(0.42))
+                    .id(prompt)
+                    .transition(reduceMotion ? .opacity : .push(from: .bottom))
+            } else {
+                HStack(spacing: 9) {
+                    Circle()
+                        .fill(Theme.pink)
+                        .frame(width: 7, height: 7)
+                        .scaleEffect(1 + (wake?.beat ?? 0) * 0.5)
+                        .opacity(listening ? 1 : 0.35)
+                        .shadow(color: Theme.pink.opacity(listening ? 0.8 : 0), radius: 4)
+                        .animation(.easeOut(duration: 0.12), value: wake?.beat ?? 0)
+                    Text(listening ? "Listening" : "Starting voice\u{2026}")
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+                .transition(reduceMotion ? .opacity : .push(from: .bottom))
+            }
         }
-        .accessibilityLabel(label)
+        .font(.system(size: 17))
+        .lineLimit(1)
+        // Clip the lines rolling past, with room at the sides for the dot's glow.
+        .padding(.horizontal, 8)
+        .clipped()
+        .padding(.horizontal, -8)
+        .animation(.smooth(duration: 0.45), value: showingPrompt)
+        .animation(.smooth(duration: 0.45), value: prompt)
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3.2))
+                if bag.isEmpty { bag = Self.prompts.shuffled() }
+                prompt = bag.removeLast()
+                showingPrompt = true
+                try? await Task.sleep(for: .seconds(3.6))
+                showingPrompt = false
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(listening ? "Listening for Hey Selector" : "Starting voice")
     }
 }

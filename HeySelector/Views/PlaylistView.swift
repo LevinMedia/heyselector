@@ -7,16 +7,52 @@ struct PlaylistView: View {
     let playlist: Playlist
 
     @Environment(MusicService.self) private var music
+    @Environment(WakeWordController.self) private var wake
     @Environment(\.modelContext) private var context
     @State private var isRetrying = false
     @State private var generator = PlaylistGenerator()
     @State private var thread: ChatThread?
     @State private var showChat = false
-    @State private var showVoice = false
     @Environment(ChatGPTAuth.self) private var auth
     @Environment(\.openCrate) private var openCrate
 
     private var entries: [PlaylistEntry] { playlist.orderedEntries }
+
+    // MARK: Song or list
+
+    /// Which middle the screen should show: the playing song on its own, or the tracklist. The
+    /// song view needs this crate to be the one playing.
+    private var wantedMode: ViewModeSwitch.Mode { wake.showsNowPlaying && playingHere ? .single : .list }
+    /// The middle actually on screen. It trails `wantedMode` by a dip: the old middle fades fully
+    /// out, then the new one fades up, while everything above and below stays put.
+    @State private var shownMode: ViewModeSwitch.Mode?
+    @State private var middleOpacity = 1.0
+    /// The crate's name sits in the bar once the big one at the top of the list scrolls away (and
+    /// always in song view).
+    @State private var scrolledPastTitle = false
+    @State private var screenWidth: CGFloat = 390
+
+    private var mode: ViewModeSwitch.Mode { shownMode ?? wantedMode }
+
+    private var viewSwitch: some View {
+        ViewModeSwitch(mode: mode, singleAvailable: playingHere, chrome: false,
+                       onSingle: { wake.showsNowPlaying = true },
+                       onList: { wake.showsNowPlaying = false })
+    }
+
+    private func dip(to next: ViewModeSwitch.Mode) {
+        guard next != mode else { return }
+        withAnimation(.easeIn(duration: 0.18)) { middleOpacity = 0 } completion: {
+            shownMode = next
+            withAnimation(.easeOut(duration: 0.26)) { middleOpacity = 1 }
+        }
+    }
+
+    /// True when the song playing is from this crate, so there's a single view to show.
+    private var playingHere: Bool {
+        guard let id = music.currentItemID else { return false }
+        return entries.contains { $0.appleMusicID == id }
+    }
 
     /// This crate's saved conversation.
     private var crateThread: ChatThread {
@@ -30,6 +66,11 @@ struct PlaylistView: View {
         }
     }
 
+    /// Voice mode about this crate. Home presents it, so a hand-off can swap it for now playing in place.
+    private func openVoice() {
+        wake.openVoice(.init(context: playlist.name, respond: voiceTurn, onKeyboard: { showChat = true }))
+    }
+
     /// Talking about this crate goes through its chat, so the thread keeps what was said.
     private func voiceTurn(_ heard: String, update: @escaping (VoiceUpdate) -> Void) async -> VoiceTurn {
         guard let outcome = await generator.send(heard, in: crateThread, focus: playlist, auth: auth,
@@ -40,6 +81,8 @@ struct PlaylistView: View {
         return VoiceTurn(say: VoiceTurn.announce(made)) {
             openCrate(made)
             Task { await music.play(made.orderedEntries) }
+            // Voice stays live: "Hey Selector" listens while the new crate plays.
+            wake.carryOverFromVoice()
         }
     }
     private var matchedCount: Int { entries.filter { $0.resolution == .matched }.count }
@@ -50,9 +93,79 @@ struct PlaylistView: View {
     var body: some View {
         ZStack {
             Theme.background
+            Group {
+                if mode == .single {
+                    SongArtwork(name: playlist.name, summary: playlist.summary)
+                } else {
+                    tracklist
+                }
+            }
+            .opacity(middleOpacity)
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { screenWidth = $0 }
+        .onAppear { if shownMode == nil { shownMode = wantedMode } }
+        .onChange(of: wantedMode) { _, next in dip(to: next) }
+        // The same bar in both views: back, then the crate's name beside it on the left (once the
+        // big one has scrolled away, or always in song view), song or list on the right.
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            // All the room between the back button and the switch, so the name isn't cut to a few letters.
+            // Both views carry the crate's name at the top; the bar shows it once the list scrolls it away.
+            BarTitle(title: playlist.name, visible: mode == .list && scrolledPastTitle,
+                     width: max(80, screenWidth - 200))
+            ToolbarItem(placement: .topBarTrailing) { viewSwitch }
+        }
+        .toolbarBackground(.hidden, for: .navigationBar)
+        // The same bottom in both views: what's playing, the playhead and transport, then the composer.
+        // Tapping the composer slides the conversation up over the crate, so typing never squeezes this screen.
+        .safeAreaInset(edge: .bottom) {
+            VStack(spacing: 0) {
+                // The list fades out under the controls; the song view has nothing to fade, so it
+                // drops that strip and the artwork centres in the real space above the title.
+                PlayerControls(entries: entries, framed: mode == .list)
+                    .padding(.top, mode == .list ? 0 : 16)
+                ChatLauncher(placeholder: "Ask HeySelector",
+                             onOpen: { showChat = true }, onVoice: openVoice)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 18)
+                    .padding(.bottom, 8)
+                    .background(Color.black.ignoresSafeArea(edges: .bottom))
+            }
+        }
+        .fullScreenCover(isPresented: $showChat) {
+            ConversationView(title: playlist.name, thread: thread, generator: generator, autofocus: true,
+                             onClose: { showChat = false }, onSend: send,
+                             onVoice: {
+                                 showChat = false
+                                 // After the chat is away: two presentations can't overlap.
+                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { openVoice() }
+                             })
+                .background(Color.black.ignoresSafeArea())
+                .preferredColorScheme(.dark)
+                .environment(\.openCrate) { crate in
+                    showChat = false
+                    openCrate(crate)
+                }
+        }
+        .onAppear {
+            // Older crates may still hold songs Apple Music didn't have.
+            playlist.removeNotFound(in: context)
+            try? context.save()
+            if thread == nil { thread = ChatThread.forCrate(playlist, in: context) }
+        }
+        .task { await music.preload(entries.compactMap(\.appleMusicID)) }
+    }
+
+    /// The tracklist, with the crate's big name at the top.
+    private var tracklist: some View {
             ScrollViewReader { proxy in
             List {
                 Section {
+                    Text(playlist.name)
+                        .font(.largeTitle.weight(.bold))
+                        .lineLimit(2)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                     header
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -82,48 +195,16 @@ struct PlaylistView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y + $0.contentInsets.top > 44 } action: { _, past in
+                scrolledPastTitle = past
+            }
             // Keep the playing song in view, centred, as the queue moves on.
             .onChange(of: currentID) { _, _ in scrollToCurrent(proxy, animated: true) }
+            // Opens centred on the playing song: if it's near the top or the end, the list can only
+            // go so far, so it stays at the top or the bottom. With nothing playing from here, it
+            // opens at the top.
             .onAppear { scrollToCurrent(proxy, animated: false) }
             }
-        }
-        // Native large title: big at the top, then it settles into the navigation bar as you scroll.
-        .navigationTitle(playlist.name)
-        .navigationBarTitleDisplayMode(.large)
-        // Now playing, then a launcher that looks like the composer: tapping it slides the
-        // conversation up over the crate (keyboard ready), so typing never squeezes this screen.
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 0) {
-                PlayerControls(entries: entries)
-                ChatLauncher(placeholder: "Ask HeySelector",
-                             onOpen: { showChat = true }, onVoice: { showVoice = true })
-                    .padding(.horizontal, 16)
-                    .padding(.top, 18)
-                    .padding(.bottom, 8)
-                    .background(Color.black.ignoresSafeArea(edges: .bottom))
-            }
-        }
-        .fullScreenCover(isPresented: $showChat) {
-            ConversationView(title: playlist.name, thread: thread, generator: generator, autofocus: true,
-                             onClose: { showChat = false }, onSend: send,
-                             onVoice: { showChat = false; showVoice = true })
-                .background(Color.black.ignoresSafeArea())
-                .preferredColorScheme(.dark)
-                .environment(\.openCrate) { crate in
-                    showChat = false
-                    openCrate(crate)
-                }
-        }
-        .fullScreenCover(isPresented: $showVoice) {
-            VoiceModeView(context: playlist.name, respond: voiceTurn) { showChat = true }
-        }
-        .onAppear {
-            // Older crates may still hold songs Apple Music didn't have.
-            playlist.removeNotFound(in: context)
-            try? context.save()
-            if thread == nil { thread = ChatThread.forCrate(playlist, in: context) }
-        }
-        .task { await music.preload(entries.compactMap(\.appleMusicID)) }
     }
 
     private func scrollToCurrent(_ proxy: ScrollViewProxy, animated: Bool) {
@@ -254,10 +335,15 @@ private struct TrackRow: View {
 
 /// The prototype's transport, sitting on the background rather than a card:
 /// now playing, gradient scrubber with times, and restart / previous / play / next / shuffle.
-private struct PlayerControls: View {
+struct PlayerControls: View {
     let entries: [PlaylistEntry]
+    /// Off where the song's title is already shown (the now-playing view).
+    var showsTitle = true
+    /// The fade to black behind it, for sitting over the tracklist. Off on a backdrop of its own.
+    var framed = true
 
     @Environment(MusicService.self) private var music
+    @Environment(WakeWordController.self) private var wake: WakeWordController?
     @ObservedObject private var state = ApplicationMusicPlayer.shared.state
 
     /// The playing entry, if the player is playing this playlist.
@@ -272,6 +358,7 @@ private struct PlayerControls: View {
     var body: some View {
         let shown = currentEntry ?? firstPlayable
         VStack(alignment: .leading, spacing: 0) {
+            if showsTitle {
             VStack(alignment: .leading, spacing: 3) {
                 Text(shown.map { $0.matchedTitle ?? $0.title } ?? "Nothing to play yet")
                     .font(.system(size: 17, weight: .semibold))
@@ -282,6 +369,12 @@ private struct PlayerControls: View {
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            // Tapping what's playing opens the single view.
+            .contentShape(Rectangle())
+            .onTapGesture { if currentEntry != nil { wake?.showsNowPlaying = true } }
+            .accessibilityAddTraits(currentEntry != nil ? .isButton : [])
+            .accessibilityHint(currentEntry != nil ? "Opens the song on its own" : "")
+            }
 
             Scrubber(time: currentEntry == nil ? 0 : music.playbackTime,
                      duration: shown?.durationSeconds ?? 0,
@@ -291,16 +384,15 @@ private struct PlayerControls: View {
             HStack(spacing: 14) {
                 TransportButton(systemName: "arrow.counterclockwise", label: "Restart song") {
                     guard currentEntry != nil else { return }
-                    music.seek(to: 0)
+                    music.restart()
                 }
                 TransportButton(systemName: "backward.end.fill", label: "Previous song") {
                     guard currentEntry != nil else { return }
                     Task {
                         if music.playbackTime > 3 {
-                            music.seek(to: 0)
+                            music.restart()
                         } else {
-                            try? await ApplicationMusicPlayer.shared.skipToPreviousEntry()
-                            music.pollPlayer()
+                            await music.previous()
                         }
                     }
                 }
@@ -324,10 +416,7 @@ private struct PlayerControls: View {
                 .accessibilityLabel(showsPause ? "Pause" : "Play")
                 TransportButton(systemName: "forward.end.fill", label: "Next song") {
                     guard currentEntry != nil else { return }
-                    Task {
-                        try? await ApplicationMusicPlayer.shared.skipToNextEntry()
-                        music.pollPlayer()
-                    }
+                    Task { await music.next() }
                 }
                 TransportButton(systemName: "shuffle", label: "Shuffle", isOn: state.shuffleMode == .songs) {
                     state.shuffleMode = state.shuffleMode == .songs ? .off : .songs
@@ -338,11 +427,11 @@ private struct PlayerControls: View {
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 22)
-        .padding(.top, 110)
+        .padding(.top, framed ? 110 : 0)
         .padding(.bottom, 6)
         // No card: a long, eased fade to pure black, so tracks dim cleanly as they slide down.
         // No blur: blurring the artwork smeared its colors into a muddy band.
-        .background(
+        .background(framed ? AnyView(
             LinearGradient(stops: [.init(color: .black.opacity(0), location: 0),
                                    .init(color: .black.opacity(0.2), location: 0.14),
                                    .init(color: .black.opacity(0.45), location: 0.28),
@@ -352,7 +441,7 @@ private struct PlayerControls: View {
                                    .init(color: .black, location: 1)],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea(edges: .bottom)
-                .allowsHitTesting(false)
+                .allowsHitTesting(false)) : AnyView(EmptyView())
         )
     }
 }
@@ -495,5 +584,81 @@ struct MiniPlayer: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 4)
         }
+    }
+}
+
+/// Song view's middle: the playing song's artwork, big and square, centred in the space between
+/// the bar and the controls (which carry the title, playhead and transport in both views).
+private struct SongArtwork: View {
+    let name: String
+    let summary: String
+    @ObservedObject private var queue = ApplicationMusicPlayer.shared.queue
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // The crate's name and note, the same size and place as at the top of the list, so
+            // switching views keeps them still.
+            VStack(alignment: .leading, spacing: 14) {
+                Text(name)
+                    .font(.largeTitle.weight(.bold))
+                    .lineLimit(2)
+                if !summary.isEmpty {
+                    Text(summary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            artwork
+        }
+    }
+
+    /// The artwork, square, centred in the space between the note and the song's title.
+    private var artwork: some View {
+        GeometryReader { geometry in
+            let side = min(geometry.size.width - 48, geometry.size.height - 24)
+            Group {
+                if let artwork = queue.currentEntry?.artwork {
+                    ArtworkImage(artwork, width: side, height: side)
+                } else {
+                    Rectangle().fill(.white.opacity(0.08))
+                        .overlay(Image(systemName: "music.note").font(.system(size: 60)).foregroundStyle(.white.opacity(0.3)))
+                }
+            }
+            .frame(width: max(side, 0), height: max(side, 0))
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .accessibilityElement()
+        .accessibilityLabel(queue.currentEntry.map { "\($0.title), \($0.subtitle ?? "")" } ?? "Nothing playing")
+    }
+}
+
+/// The crate's name in the bar, on the left beside the back button: plain text, not a glass button.
+private struct BarTitle: ToolbarContent {
+    let title: String
+    let visible: Bool
+    let width: CGFloat
+
+    var body: some ToolbarContent {
+        if #available(iOS 26.0, *) {
+            ToolbarItem(placement: .topBarLeading) { label }
+                .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .topBarLeading) { label }
+        }
+    }
+
+    private var label: some View {
+        Text(title)
+            .font(.headline)
+            .lineLimit(1)
+            .frame(width: width, alignment: .leading)
+            .opacity(visible ? 1 : 0)
+            .animation(.easeOut(duration: 0.2), value: visible)
+            .accessibilityAddTraits(.isHeader)
     }
 }

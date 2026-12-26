@@ -9,6 +9,22 @@ import SwiftData
 @MainActor
 @Observable
 final class PlaylistGenerator {
+    /// One thing the selector did while working, for hands-free mode's readout.
+    struct StatusLine: Equatable {
+        enum Kind: Equatable { case thought, search, name, note, pick, found, missing }
+        var kind: Kind
+        var text: String
+    }
+
+    /// Progress for voice mode: the chat's title and lines, plus the instrument label and full record.
+    struct StatusReport {
+        var title: String
+        var label: String
+        var counter: String?
+        var lines: [StatusLine]
+        var detail: [String]
+    }
+
     enum Stage: Int, Comparable {
         case understanding, searching, picking, matching, done
 
@@ -39,6 +55,14 @@ final class PlaylistGenerator {
     private(set) var error: String?
     /// Web searches run so far, by query.
     private(set) var searches: [String] = []
+    /// Songs picked so far ("Artist — Title"), read from the tracklist as the model writes it.
+    private(set) var picked: [String] = []
+    /// The newest heading of the model's reasoning summary ("Weighing deep cuts against classics").
+    private(set) var thought: String?
+    /// The tracklist call's arguments as written so far (partial JSON), for its name and commentary.
+    @ObservationIgnored private var toolDraft = ""
+    /// Songs checked in Apple Music so far, and whether each was found.
+    private(set) var checked: [(song: String, found: Bool)] = []
     /// Messages saved by this generator, which type themselves on when first shown.
     private(set) var fresh: Set<UUID> = []
     @ObservationIgnored private var startedAt = Date()
@@ -77,6 +101,10 @@ final class PlaylistGenerator {
         error = nil
         searched = false
         searches = []
+        picked = []
+        checked = []
+        thought = nil
+        toolDraft = ""
         matched = (0, 0)
         stage = .understanding
         startedAt = Date()
@@ -113,27 +141,41 @@ final class PlaylistGenerator {
             var told = false
             var ending: ResponsesClient.FunctionCall?
             let client = ResponsesClient(auth: auth)
+            let began = Date()
+            var firstWords = false
 
             // Memory and recall run here and go back to the model; making or changing a crate ends the turn.
-            for _ in 0..<4 {
+            for pass in 0..<4 {
+                turnLog(String(format: "pass %d at %.1fs", pass + 1, Date().timeIntervalSince(began)))
                 let prior = said
                 let onEvent: (ResponsesClient.Event) -> Void = { event in
                     switch event {
                     case .text(let text):
+                        if !firstWords {
+                            firstWords = true
+                            voiceLog(String(format: "first words from the model after %.1f s", Date().timeIntervalSince(began)))
+                        }
                         if self.stage == .understanding { self.understanding = Self.join(prior, text) }
                     case .searching:
                         self.searched = true
                         self.tell(&told)
                         self.cue(.lookingUp)
                         if self.stage < .searching { self.stage = .searching }
+                        self.reportProgress()
                     case .searched(let query):
                         self.searched = true
                         if !query.isEmpty && !self.searches.contains(query) { self.searches.append(query) }
+                        self.reportProgress()
+                    case .toolArguments(let json):
+                        if self.stage == .picking { self.notePicks(in: json) }
+                    case .thinking(let summary):
+                        self.noteThought(summary)
                     case .callingTool(let name):
                         if name == "create_playlist" || name == "update_crate" {
                             self.tell(&told)
                             self.cue(name == "create_playlist" ? .pulling : .reworking)
                             self.stage = .picking
+                            self.reportProgress()
                         } else if name == "recall" {
                             self.tell(&told)
                             self.cue(.recalling)
@@ -156,6 +198,7 @@ final class PlaylistGenerator {
 
                 ending = output.calls.first { $0.name == "create_playlist" || $0.name == "update_crate" }
                 let local = output.calls.filter { ["remember", "forget", "recall"].contains($0.name) }
+                turnLog("pass \(pass + 1) calls: \(output.calls.map(\.name)); another pass: \(!local.isEmpty && ending == nil)")
                 guard !local.isEmpty, ending == nil else {
                     // Notes saved alongside a crate still count.
                     for call in local { _ = runLocal(call, inContext: inContext, context: context) }
@@ -225,12 +268,156 @@ final class PlaylistGenerator {
         }
     }
 
+    // MARK: Progress
+
+    /// The step in progress, for the chat and voice mode. (The selector's read is shown separately.)
+    var statusTitle: String {
+        switch stage {
+        case .understanding, .searching:
+            searched ? "Searching the web" : "Thinking"
+        case .picking:
+            picked.isEmpty ? "Picking tracks" : "Picking tracks (\(picked.count))"
+        case .matching, .done:
+            "Finding them in Apple Music (\(matched.done) of \(matched.total))"
+        }
+    }
+
+    /// The step as an instrument readout: a short label and its counter ("PICKING", "12").
+    var statusLabel: (label: String, counter: String?) {
+        switch stage {
+        case .understanding, .searching:
+            (searched ? "Searching" : "Thinking", searches.isEmpty ? nil : "\(searches.count)")
+        case .picking:
+            ("Picking", picked.isEmpty ? nil : "\(picked.count)")
+        case .matching, .done:
+            ("Matching", "\(matched.done)/\(matched.total)")
+        }
+    }
+
+    /// Everything the step has done so far, by kind, oldest first: the full record behind
+    /// `statusDetail`, for hands-free mode's rolling readout.
+    var statusLines: [StatusLine] {
+        switch stage {
+        case .understanding, .searching:
+            return searches.map { StatusLine(kind: .search, text: $0) } + [thought].compactMap { $0.map { StatusLine(kind: .thought, text: $0) } }
+        case .picking:
+            if picked.isEmpty {
+                let name = Self.partialString("name", in: toolDraft).map { StatusLine(kind: .name, text: $0) }
+                let note = Self.partialString("message", in: toolDraft).map { StatusLine(kind: .note, text: String($0.suffix(220))) }
+                return [thought.map { StatusLine(kind: .thought, text: $0) }, name, note].compactMap { $0 }
+            }
+            return picked.map { StatusLine(kind: .pick, text: $0) }
+        case .matching, .done:
+            return checked.map { StatusLine(kind: $0.found ? .found : .missing, text: $0.song) }
+        }
+    }
+
+    /// What the step is doing right now, newest last: what it's thinking about, the latest searches,
+    /// what it's writing before the songs, the picks, or the matches.
+    var statusDetail: [String] {
+        switch stage {
+        case .understanding, .searching:
+            return Array((searches.suffix(2).map { "\u{201C}\($0)\u{201D}" } + [thought].compactMap { $0 }).suffix(3))
+        case .picking:
+            if picked.isEmpty {
+                // The name and commentary come before the songs: show them as they're written.
+                let name = Self.partialString("name", in: toolDraft).map { "Calling it \u{201C}\($0)\u{201D}" }
+                let note = Self.partialString("message", in: toolDraft).flatMap(Self.preview)
+                return Array([thought, name, note].compactMap { $0 }.suffix(3))
+            }
+            return Array(picked.suffix(3))
+        case .matching, .done:
+            return checked.suffix(3).map { $0.found ? $0.song : "\($0.song) (not on Apple Music)" }
+        }
+    }
+
+    /// Reads finished "artist"/"title" pairs out of the tracklist JSON while it's still being written.
+    private func notePicks(in json: String) {
+        func snapshot(_ draft: String) -> (name: String?, chunk: Int) {
+            // Every couple of words, so hands-free mode's commentary ticker moves smoothly.
+            (Self.partialString("name", in: draft), (Self.partialString("message", in: draft)?.count ?? 0) / 12)
+        }
+        let before = snapshot(toolDraft)
+        toolDraft = json
+        let after = snapshot(json)
+        // Refresh the preview every few words of commentary, not on every character.
+        if picked.isEmpty, before.name != after.name || before.chunk != after.chunk { reportProgress() }
+        let found = Self.picks(in: json)
+        guard found.count != picked.count else { return }
+        picked = found
+        reportProgress()
+    }
+
+    /// Every song whose artist and title are both fully written in a (possibly unfinished) tracklist JSON.
+    nonisolated static func picks(in json: String) -> [String] {
+        let pattern = #""artist"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"title"\s*:\s*"((?:[^"\\]|\\.)*)""#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let range = NSRange(json.startIndex..., in: json)
+        return regex.matches(in: json, range: range).compactMap { match -> String? in
+            guard let artist = Range(match.range(at: 1), in: json), let title = Range(match.range(at: 2), in: json)
+            else { return nil }
+            return "\(unescape(json[artist])) \u{2014} \(unescape(json[title]))"
+        }
+    }
+
+    /// A string field's value from partial JSON, even if it's still being written. Nil until it starts.
+    nonisolated static func partialString(_ key: String, in json: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #""\#(key)"\s*:\s*"((?:[^"\\]|\\.)*)"#) else { return nil }
+        guard let match = regex.firstMatch(in: json, range: NSRange(json.startIndex..., in: json)),
+              let range = Range(match.range(at: 1), in: json) else { return nil }
+        let value = unescape(json[range]).replacingOccurrences(of: "\\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    /// The end of what's been written so far, short enough for one line.
+    nonisolated static func preview(_ text: String) -> String? {
+        let words = text.split(separator: " ")
+        guard !words.isEmpty else { return nil }
+        let tail = words.suffix(9).joined(separator: " ")
+        return words.count > 9 ? "\u{2026}\(tail)" : tail
+    }
+
+    /// Keeps the newest bold heading of the reasoning summary ("**Weighing deep cuts**"), or its first line.
+    private func noteThought(_ summary: String) {
+        let parts = summary.components(separatedBy: "**")
+        // Headings sit between pairs of "**"; one still missing its closing "**" is still being written.
+        let headings = parts.indices.filter { $0 % 2 == 1 && $0 < parts.count - 1 }.map { parts[$0] }
+        guard let line = headings.last?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !line.isEmpty, line.count < 90, line != thought else { return }
+        thought = line
+        reportProgress()
+    }
+
+    nonisolated private static func unescape(_ text: Substring) -> String {
+        text.replacingOccurrences(of: #"\""#, with: "\"").replacingOccurrences(of: #"\\"#, with: "\\")
+    }
+
+    private func noteChecked(_ entries: ArraySlice<PlaylistEntry>) {
+        let now = entries.map { entry in
+            ("\(entry.matchedArtist ?? entry.artist) \u{2014} \(entry.matchedTitle ?? entry.title)", entry.resolution == .matched)
+        }
+        guard now.count != checked.count else { return }
+        checked = now
+        reportProgress()
+    }
+
+    /// Sends voice mode the same progress the chat shows.
+    private func reportProgress() {
+        let label = statusLabel
+        voice?(.progress(StatusReport(title: statusTitle, label: label.label, counter: label.counter,
+                                      lines: statusLines, detail: statusDetail)))
+    }
+
     /// Hands voice mode the opening read, once per turn.
     private func tell(_ told: inout Bool) {
         guard !told else { return }
         told = true
         let text = understanding.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty { voice?(.opening(text)) }
+        if !text.isEmpty {
+            voiceLog("opening read handed to voice (\(text.split(separator: " ").count) words)")
+            voice?(.opening(text))
+        }
     }
 
     /// A short spoken status update, at most once per kind per turn.
@@ -287,8 +474,10 @@ final class PlaylistGenerator {
         cue(.matching)
         stage = .matching
         matched = (0, entries.count)
+        reportProgress()
         await music.resolve(entries) { done in
             self.matched = (done, entries.count)
+            self.noteChecked(entries.prefix(done))
         }
         let leftOut = entries.filter { $0.resolution == .notFound }.map { "\($0.artist) — \($0.title)" }
         playlist.workLog = WorkLog(seconds: Date().timeIntervalSince(startedAt), searches: searches,
@@ -330,7 +519,11 @@ final class PlaylistGenerator {
             cue(.matching)
             stage = .matching
             matched = (0, added.count)
-            await music.resolve(added) { done in self.matched = (done, added.count) }
+            reportProgress()
+            await music.resolve(added) { done in
+                self.matched = (done, added.count)
+                self.noteChecked(added.prefix(done))
+            }
         }
         playlist.removeNotFound(in: context)
         playlist.updatedAt = Date()

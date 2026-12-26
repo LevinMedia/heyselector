@@ -21,7 +21,10 @@ final class MusicService {
     private(set) var isPlaying = false
     private(set) var playbackTime: TimeInterval = 0
     private(set) var currentItemID: String?
+    /// The crate that playback was last started from, for "Hey Selector" commands and replies.
+    private(set) var nowPlaying: Playlist?
     @ObservationIgnored private var pollTimer: Timer?
+    @ObservationIgnored private var lastStatus: MusicPlayer.PlaybackStatus?
 
     var isAuthorized: Bool { authorization == .authorized }
 
@@ -33,7 +36,12 @@ final class MusicService {
 
     func pollPlayer() {
         let player = ApplicationMusicPlayer.shared
-        let playing = player.state.playbackStatus == .playing
+        let status = player.state.playbackStatus
+        if status != lastStatus {
+            voiceLog("player status \(status)")
+            lastStatus = status
+        }
+        let playing = status == .playing
         if playing != isPlaying { isPlaying = playing }
         let time = player.playbackTime
         if abs(time - playbackTime) > 0.2 || (time == 0 && playbackTime != 0) { playbackTime = time }
@@ -54,6 +62,21 @@ final class MusicService {
     func seek(to time: TimeInterval) {
         ApplicationMusicPlayer.shared.playbackTime = time
         playbackTime = time
+    }
+
+    func next() async {
+        try? await ApplicationMusicPlayer.shared.skipToNextEntry()
+        pollPlayer()
+    }
+
+    func previous() async {
+        try? await ApplicationMusicPlayer.shared.skipToPreviousEntry()
+        pollPlayer()
+    }
+
+    /// The current song from the top.
+    func restart() {
+        seek(to: 0)
     }
 
     func connect() async {
@@ -87,6 +110,8 @@ final class MusicService {
     /// Resolves each entry against the Apple Music catalog, a few at a time.
     func resolve(_ entries: [PlaylistEntry], onProgress: (Int) -> Void = { _ in }) async {
         lastError = nil
+        let started = Date()
+        defer { turnLog(String(format: "matched %d songs in Apple Music in %.1fs", entries.count, Date().timeIntervalSince(started))) }
         let requests = entries.map { (artist: $0.artist, title: $0.title, note: $0.versionNote) }
         var finished = 0
         var firstError: Error?
@@ -243,12 +268,15 @@ final class MusicService {
             return
         }
         let startSong = start?.appleMusicID.flatMap { id in songs.first { $0.id.rawValue == id } }
+        nowPlaying = entries.first?.playlist
 
         let player = ApplicationMusicPlayer.shared
         player.queue = ApplicationMusicPlayer.Queue(for: songs, startingAt: startSong)
         do {
+            voiceLog("playing \(songs.count) songs")
             try await player.play()
         } catch {
+            voiceLog("play failed: \(error.localizedDescription)")
             lastError = canPlayCatalog
                 ? "Couldn't start playback. \(error.localizedDescription)"
                 : "Playing full songs needs an Apple Music subscription."

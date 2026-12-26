@@ -12,12 +12,28 @@
 
 /* Begin PBXFileReference section */
 		A10000000000000000000001 /* HeySelector.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HeySelector.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000031 /* HeySelectorTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = HeySelectorTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
+
+/* Begin PBXContainerItemProxy section */
+		A10000000000000000000039 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A1000000000000000000000A /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A10000000000000000000006;
+			remoteInfo = HeySelector;
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		A10000000000000000000002 /* HeySelector */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = HeySelector;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000032 /* HeySelectorTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = HeySelectorTests;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -31,6 +47,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A10000000000000000000033 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -38,6 +61,7 @@
 			isa = PBXGroup;
 			children = (
 				A10000000000000000000002 /* HeySelector */,
+				A10000000000000000000032 /* HeySelectorTests */,
 				A10000000000000000000005 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -46,6 +70,7 @@
 			isa = PBXGroup;
 			children = (
 				A10000000000000000000001 /* HeySelector.app */,
+				A10000000000000000000031 /* HeySelectorTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -76,6 +101,29 @@
 			productReference = A10000000000000000000001 /* HeySelector.app */;
 			productType = "com.apple.product-type.application";
 		};
+		A10000000000000000000036 /* HeySelectorTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000000000000000000037 /* Build configuration list for PBXNativeTarget "HeySelectorTests" */;
+			buildPhases = (
+				A10000000000000000000034 /* Sources */,
+				A10000000000000000000033 /* Frameworks */,
+				A10000000000000000000035 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A1000000000000000000003A /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				A10000000000000000000032 /* HeySelectorTests */,
+			);
+			name = HeySelectorTests;
+			packageProductDependencies = (
+			);
+			productName = HeySelectorTests;
+			productReference = A10000000000000000000031 /* HeySelectorTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -88,6 +136,10 @@
 				TargetAttributes = {
 					A10000000000000000000006 = {
 						CreatedOnToolsVersion = 26.0;
+					};
+					A10000000000000000000036 = {
+						CreatedOnToolsVersion = 26.0;
+						TestTargetID = A10000000000000000000006;
 					};
 				};
 			};
@@ -109,12 +161,20 @@
 			projectRoot = "";
 			targets = (
 				A10000000000000000000006 /* HeySelector */,
+				A10000000000000000000036 /* HeySelectorTests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		A10000000000000000000009 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000035 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -131,7 +191,22 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A10000000000000000000034 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A1000000000000000000003A /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A10000000000000000000006 /* HeySelector */;
+			targetProxy = A10000000000000000000039 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		A1000000000000000000000C /* Debug */ = {
@@ -202,8 +277,8 @@
 				INFOPLIST_KEY_CFBundleDisplayName = HeySelector;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
 				INFOPLIST_KEY_NSAppleMusicUsageDescription = "HeySelector finds the songs you ask for in Apple Music and plays them.";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "HeySelector listens when you talk to it. Your voice is transcribed on your iPhone and the audio never leaves it.";
-				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "While voice gets ready the first time, HeySelector uses your iPhone's on-device speech recognition. Your voice stays on your iPhone.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "HeySelector listens when you talk to it, and for \"Hey Selector\" while music plays if you turn that on. Your voice is transcribed on your iPhone and the audio never leaves it.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "HeySelector uses your iPhone's on-device speech recognition to hear \"Hey Selector\" and to follow what you say in voice mode. Your voice stays on your iPhone.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -237,8 +312,8 @@
 				INFOPLIST_KEY_CFBundleDisplayName = HeySelector;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
 				INFOPLIST_KEY_NSAppleMusicUsageDescription = "HeySelector finds the songs you ask for in Apple Music and plays them.";
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "HeySelector listens when you talk to it. Your voice is transcribed on your iPhone and the audio never leaves it.";
-				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "While voice gets ready the first time, HeySelector uses your iPhone's on-device speech recognition. Your voice stays on your iPhone.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "HeySelector listens when you talk to it, and for \"Hey Selector\" while music plays if you turn that on. Your voice is transcribed on your iPhone and the audio never leaves it.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "HeySelector uses your iPhone's on-device speech recognition to hear \"Hey Selector\" and to follow what you say in voice mode. Your voice stays on your iPhone.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -259,6 +334,46 @@
 			};
 			name = Release;
 		};
+		A1000000000000000000003B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.levinmedia.heyselector.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_STRICT_CONCURRENCY = minimal;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/HeySelector.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/HeySelector";
+			};
+			name = Debug;
+		};
+		A1000000000000000000003C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.levinmedia.heyselector.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_STRICT_CONCURRENCY = minimal;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/HeySelector.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/HeySelector";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -276,6 +391,15 @@
 			buildConfigurations = (
 				A1000000000000000000000C /* Debug */,
 				A1000000000000000000000D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000037 /* Build configuration list for PBXNativeTarget "HeySelectorTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A1000000000000000000003B /* Debug */,
+				A1000000000000000000003C /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

@@ -182,13 +182,13 @@ final class OpenAIVoice {
 
     // MARK: - Fixed lines
 
-    /// Renders the acknowledgements and cues once per voice and saves them (at normal speed; the
+    /// Renders the cues once per voice and saves them (at normal speed; the
     /// speed sliders stretch them on playback), so they play instantly and cost nothing after that.
     func warmLines() {
         guard warming == nil, usableKey != nil else { return }
         warming = Task { [weak self] in
             let voice = Self.voice
-            let lines = Affirmation.lines + VoiceCue.allCases.map(\.text)
+            let lines = VoiceCue.allCases.map(\.text)
             for line in lines where VoiceLines.cached(line, in: Self.linesFolder(voice)) == nil {
                 guard let key = self?.usableKey else { break }
                 do {
@@ -279,7 +279,7 @@ struct OpenAIError: Error {
     var isAccountProblem: Bool { status == 401 || status == 403 || code == "insufficient_quota" }
 }
 
-/// Saved renderings of the fixed lines (acknowledgements, cues), per voice, in Caches.
+/// Saved renderings of the fixed lines (the cues), per voice, in Caches.
 @MainActor
 enum VoiceLines {
     private static var memory: [String: [Float]] = [:]

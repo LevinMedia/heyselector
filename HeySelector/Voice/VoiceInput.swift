@@ -242,8 +242,10 @@ final class VoiceAudio: @unchecked Sendable {
     private let stretch = AVAudioUnitTimePitch()
     private let lock = NSLock()
     private var samples: [Float] = []
-    /// The last moment of audio, so a turn that starts by talking over the selector keeps its first word.
+    /// The last few seconds of audio, so a turn that starts by talking over the selector keeps its
+    /// first word, and "Hey Selector, play…" said in one breath keeps everything after the wake phrase.
     private var preroll: [Float] = []
+    private static let prerollLimit = 64_000 // 4 s at 16 kHz
     private var capturing = false
     private var speech: SpeechJob?
 
@@ -255,18 +257,80 @@ final class VoiceAudio: @unchecked Sendable {
 
     /// True when echo cancellation is on, so it's safe to listen while speaking.
     private(set) var echoCancelled = false
+    /// True when voice processing was asked for and is on (it's what can duck other audio).
+    var voiceProcessing: Bool { echoCancelled }
+    /// The mic's spectrum (the user talking) and the output's (the selector talking), for the LED analyzer.
+    let micSpectrum = SpectrumAnalyzer(bands: LEDSpectrum.columns)
+    let outputSpectrum = SpectrumAnalyzer(bands: LEDSpectrum.columns)
     /// Called on the audio thread with the RMS level of each mic buffer.
     var onLevel: (@Sendable (Float) -> Void)?
+    /// Called on the audio thread with every 16 kHz mono mic chunk (the wake listener's feed).
+    var onSamples: (@Sendable ([Float]) -> Void)? {
+        get { lock.withLock { sampleSink } }
+        set { lock.withLock { sampleSink = newValue } }
+    }
+    private var sampleSink: (@Sendable ([Float]) -> Void)?
 
-    func start() throws {
+    /// Starts the mic. Voice processing (echo cancellation) is on unless turned off; with it on,
+    /// `otherAudioDucking` sets how far it lowers other audio, like the music (system default if nil).
+    func start(voiceProcessing: Bool = true,
+               otherAudioDucking: AVAudioVoiceProcessingOtherAudioDuckingConfiguration.Level? = nil) throws {
         let input = engine.inputNode
-        echoCancelled = (try? input.setVoiceProcessingEnabled(true)) != nil && input.isVoiceProcessingEnabled
+        echoCancelled = voiceProcessing
+            && (try? input.setVoiceProcessingEnabled(true)) != nil && input.isVoiceProcessingEnabled
+        if echoCancelled, let otherAudioDucking { setOtherAudioDucking(otherAudioDucking) }
         engine.attach(player)
         engine.attach(stretch)
         engine.connect(player, to: stretch, format: speakerFormat)
         engine.connect(stretch, to: engine.mainMixerNode, format: speakerFormat)
+        // What actually comes out of the speaker, in time with playback, for the analyzer.
+        let output = outputSpectrum
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+            guard let data = buffer.floatChannelData?[0] else { return }
+            output.add(Array(UnsafeBufferPointer(start: data, count: Int(buffer.frameLength))),
+                       sampleRate: buffer.format.sampleRate)
+        }
+        try installTapAndRun()
+        // A route or format change (voice processing settling, Bluetooth, a call ending) stops the
+        // engine. Pick the mic back up on whatever the route is now.
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.wanted else { return }
+            voiceLog("engine configuration changed, running=\(self.engine.isRunning); restarting")
+            do { try self.installTapAndRun() } catch { voiceLog("restart failed: \(error.localizedDescription)") }
+            // A line was being spoken: the restart stopped its player, so pick it back up.
+            if self.lock.withLock({ self.speech != nil }) {
+                voiceLog("resuming speech after the engine restart")
+                self.player.play()
+            }
+        }
+        if !engine.isRunning {
+            // Seen on device: start() returns but the engine has already stopped. Try once more.
+            voiceLog("engine stopped right after starting; retrying")
+            try installTapAndRun()
+            voiceLog("after retry running=\(engine.isRunning)")
+        }
+    }
 
+    /// Restarts the engine if it stopped on its own while it's still wanted. True if it's running.
+    @discardableResult
+    func ensureRunning() -> Bool {
+        guard wanted, !engine.isRunning else { return engine.isRunning }
+        voiceLog("engine found stopped; restarting")
+        do { try installTapAndRun() } catch { voiceLog("restart failed: \(error.localizedDescription)") }
+        return engine.isRunning
+    }
+
+    /// True between start and stop, so a configuration change restarts the engine only while it's wanted.
+    private var wanted = false
+    private var configObserver: NSObjectProtocol?
+
+    private func installTapAndRun() throws {
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
         let format = input.outputFormat(forBus: 0)
+        voiceLog("mic format \(format.sampleRate) Hz, \(format.channelCount) ch")
         guard format.sampleRate > 0, let converter = AVAudioConverter(from: format, to: micFormat) else {
             throw AppError("The microphone isn't available right now.")
         }
@@ -275,10 +339,25 @@ final class VoiceAudio: @unchecked Sendable {
         }
         engine.prepare()
         try engine.start()
+        wanted = true
+        voiceLog("engine.start returned, running=\(engine.isRunning)")
     }
 
+    /// How far voice processing lowers other audio (the music) from now on. No effect without voice processing.
+    func setOtherAudioDucking(_ level: AVAudioVoiceProcessingOtherAudioDuckingConfiguration.Level) {
+        guard echoCancelled else { return }
+        engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration =
+            AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: level)
+    }
+
+    var isRunning: Bool { engine.isRunning }
+
     func stop() {
+        wanted = false
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+        configObserver = nil
         stopSpeaking()
+        engine.mainMixerNode.removeTap(onBus: 0)
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         if echoCancelled { try? engine.inputNode.setVoiceProcessingEnabled(false) }
@@ -286,13 +365,14 @@ final class VoiceAudio: @unchecked Sendable {
 
     // MARK: Capture
 
-    /// Starts keeping mic audio for a turn, optionally starting with the last moment heard.
     /// Live transcription of the turn being captured.
     let live = LiveTranscriber()
 
-    func beginCapture(withPreroll: Bool = false) {
+    /// Starts keeping mic audio for a turn, optionally starting with the last `preroll` seconds heard.
+    func beginCapture(preroll seconds: TimeInterval = 0) {
         let start = lock.withLock { () -> [Float] in
-            samples = withPreroll ? preroll : []
+            let count = min(preroll.count, Int(seconds * micFormat.sampleRate))
+            samples = count > 0 ? Array(preroll.suffix(count)) : []
             capturing = true
             return samples
         }
@@ -313,7 +393,16 @@ final class VoiceAudio: @unchecked Sendable {
         lock.withLock { samples.removeAll() }
     }
 
+    /// Muted: mic audio is dropped as it arrives. Nothing is captured, transcribed, metered, or
+    /// measured; the engine keeps running so the selector can still speak.
+    var muted: Bool {
+        get { lock.withLock { isMuted } }
+        set { lock.withLock { isMuted = newValue } }
+    }
+    private var isMuted = false
+
     private func process(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter) {
+        if lock.withLock({ isMuted }) { return }
         let ratio = micFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
         guard let out = AVAudioPCMBuffer(pcmFormat: micFormat, frameCapacity: capacity) else { return }
@@ -332,14 +421,17 @@ final class VoiceAudio: @unchecked Sendable {
         let chunk = Array(UnsafeBufferPointer(start: data, count: Int(out.frameLength)))
         guard !chunk.isEmpty else { return }
         let rms = sqrt(chunk.reduce(0) { $0 + $1 * $1 } / Float(chunk.count))
-        lock.withLock {
+        let sink = lock.withLock { () -> (@Sendable ([Float]) -> Void)? in
             if capturing {
                 samples.append(contentsOf: chunk)
                 live.append(chunk)
             }
             preroll.append(contentsOf: chunk)
-            if preroll.count > 9_600 { preroll.removeFirst(preroll.count - 9_600) }
+            if preroll.count > Self.prerollLimit { preroll.removeFirst(preroll.count - Self.prerollLimit) }
+            return sampleSink
         }
+        sink?(chunk)
+        micSpectrum.add(chunk, sampleRate: micFormat.sampleRate)
         onLevel?(rms)
     }
 
@@ -357,6 +449,18 @@ final class VoiceAudio: @unchecked Sendable {
         let frames = Int(prebuffer * speakerFormat.sampleRate)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let job = SpeechJob(continuation)
+            // Run dry mid-line (the stream fell behind): pause cleanly and wait for a cushion
+            // again, rather than letting words drop out as audio trickles in.
+            let cushion = Int(0.45 * speakerFormat.sampleRate)
+            job.onStarved = { [weak self] in
+                // Off the audio callback: pausing the player from inside its own callback can deadlock.
+                DispatchQueue.main.async {
+                    guard let self, !job.isFinished else { return }
+                    self.player.pause()
+                    gate.rebuffer(frames: cushion)
+                    voiceLog("speech ran dry mid-line; pausing to rebuffer")
+                }
+            }
             lock.withLock { speech = job }
             Task.detached { [weak self] in
                 gate.setTarget(frames: frames)
@@ -375,7 +479,10 @@ final class VoiceAudio: @unchecked Sendable {
 
     /// Playback speed for what's spoken next (1 is as generated).
     func setSpeed(_ speed: Float) {
-        stretch.rate = min(max(speed, 0.5), 1.5)
+        let rate = min(max(speed, 0.5), 1.5)
+        stretch.rate = rate
+        // At normal speed, skip the time-stretch entirely: it can smear or skip as it starts up.
+        stretch.bypass = abs(rate - 1) < 0.01
     }
 
     /// Plays audio that's already rendered (24 kHz mono), returning when it's done or stopped.
@@ -390,6 +497,18 @@ final class VoiceAudio: @unchecked Sendable {
             job.synthesisEnded()
         }
         lock.withLock { speech = nil }
+    }
+
+    /// Plays a short sound straight away without waiting for it (at normal speed).
+    func playSound(_ samples: [Float]) {
+        guard engine.isRunning, !samples.isEmpty,
+              let buffer = AVAudioPCMBuffer(pcmFormat: speakerFormat, frameCapacity: AVAudioFrameCount(samples.count))
+        else { return }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { buffer.floatChannelData?[0].update(from: $0.baseAddress!, count: samples.count) }
+        setSpeed(1)
+        player.scheduleBuffer(buffer, completionHandler: nil)
+        if !player.isPlaying { player.play() }
     }
 
     /// A soft two-note blip that says "heard you", played straight away.
@@ -454,6 +573,14 @@ private final class PlaybackGate: @unchecked Sendable {
         }
     }
 
+    /// Playback ran dry: hold off again until this much more audio is queued.
+    func rebuffer(frames: Int) {
+        lock.withLock {
+            started = false
+            target = queued + frames
+        }
+    }
+
     /// True if playback hasn't started yet and there's something to play (generation is over).
     func takeStart(force: Bool) -> Bool {
         lock.withLock {
@@ -471,6 +598,9 @@ private final class SpeechJob: @unchecked Sendable {
     private var pending = 0
     private var ended = false
 
+    /// Called (from the audio thread) when everything queued has played but more is coming.
+    var onStarved: (@Sendable () -> Void)?
+
     init(_ continuation: CheckedContinuation<Void, Never>) {
         self.continuation = continuation
     }
@@ -480,10 +610,12 @@ private final class SpeechJob: @unchecked Sendable {
     func scheduled() { lock.withLock { pending += 1 } }
 
     func played() {
-        let done = lock.withLock { () -> Bool in
+        let (done, starved) = lock.withLock { () -> (Bool, Bool) in
             pending -= 1
-            return ended && pending <= 0
+            return (ended && pending <= 0, !ended && pending <= 0)
         }
+        // Everything queued has played but more is still coming.
+        if starved { onStarved?() }
         if done { finish() }
     }
 

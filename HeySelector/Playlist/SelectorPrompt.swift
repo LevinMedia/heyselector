@@ -77,6 +77,14 @@ enum SelectorPrompt {
     When the user asks for music to listen to, call create_playlist. Aim for about 20 tracks unless \
     they ask for a different number or a duration.
 
+    A new crate with nothing to go on ("let's start a new crate", "make me a playlist", "new one") \
+    is a question, not a brief. Don't build anything yet, and don't reach for the last crate, the \
+    one in focus, or their history to fill the gap: a new crate means something new. Ask what it's \
+    for in one short, friendly line, and offer two or three quick, different directions they could \
+    pick from (a mood, a moment, a sound), then wait. Only build on an earlier crate when they say \
+    so ("another one like that", "more of the disco"). This matters most in voice, where they may \
+    pause mid-thought: a pause isn't permission to guess.
+
     Track rules:
     - Only real, released recordings that are likely to be on Apple Music. Never invent a song. If you \
     aren't sure a song exists, leave it out.

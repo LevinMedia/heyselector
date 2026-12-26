@@ -13,7 +13,11 @@ struct LiveTurn: View {
                     .animation(.default, value: generator.understanding)
             }
             if generator.isRunning {
-                StatusTicker(title: currentStepTitle, stepKey: generator.stage.rawValue)
+                VStack(alignment: .leading, spacing: 8) {
+                    StatusTicker(title: generator.statusTitle, stepKey: generator.stage.rawValue)
+                    StatusDetail(lines: generator.statusDetail)
+                        .padding(.leading, 30)
+                }
             }
             if let error = generator.error {
                 VStack(alignment: .leading, spacing: 6) {
@@ -25,18 +29,6 @@ struct LiveTurn: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    /// The one step in progress. (The selector's reply is the "understanding"; steps start at research.)
-    private var currentStepTitle: String {
-        switch generator.stage {
-        case .understanding, .searching:
-            generator.searched ? "Searching the web" : "Thinking"
-        case .picking:
-            "Picking tracks"
-        case .matching, .done:
-            "Finding them in Apple Music (\(generator.matched.done) of \(generator.matched.total))"
-        }
     }
 }
 
@@ -203,5 +195,27 @@ private struct StatusTicker: View {
         .onChange(of: title) { _, newTitle in
             if let current = shown, !current.done { shown = (newTitle, false, current.key) }
         }
+    }
+}
+
+/// The lines under the step: the latest searches, picks, or Apple Music matches, newest at the
+/// bottom and brightest, older ones fading up and away.
+struct StatusDetail: View {
+    let lines: [String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(lines.enumerated()), id: \.element) { index, line in
+                Text(line)
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(index == lines.count - 1 ? 0.62 : 0.32))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .transition(.asymmetric(insertion: .push(from: .bottom).combined(with: .opacity),
+                                            removal: .opacity))
+            }
+        }
+        .animation(.snappy(duration: 0.25), value: lines)
+        .accessibilityElement(children: .combine)
     }
 }
