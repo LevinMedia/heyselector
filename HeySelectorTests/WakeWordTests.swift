@@ -1,3 +1,4 @@
+import AVFAudio
 import Testing
 @testable import HeySelector
 
@@ -190,5 +191,50 @@ struct CutOffArtistTests {
         // Still being said: no artist yet, so no pick between the two versions.
         #expect(PlaybackCommand.parse("play gold digger remix by", entries: entries) == nil)
         #expect(PlaybackCommand.parse("play gold digger remix by jamie", entries: entries) == .play(entries[1]))
+    }
+}
+
+/// Standby's echo canceller needs one device for both mic and speaker. On an external output it
+/// can't share with the built-in mic, iOS would pull the music onto the phone speaker instead.
+struct StandbyVoiceProcessingTests {
+    @Test(arguments: [[AVAudioSession.Port.builtInSpeaker], [.builtInReceiver], [.headphones], [.usbAudio], []])
+    func onForPhoneAndWiredOutputs(_ outputs: [AVAudioSession.Port]) {
+        #expect(WakeWordController.standbyUsesVoiceProcessing(outputs: outputs, setting: true))
+    }
+
+    @Test(arguments: [[AVAudioSession.Port.bluetoothA2DP], [.carAudio], [.bluetoothLE],
+                      [.builtInSpeaker, .bluetoothA2DP]])
+    func offForBluetoothAndCar(_ outputs: [AVAudioSession.Port]) {
+        #expect(!WakeWordController.standbyUsesVoiceProcessing(outputs: outputs, setting: true))
+    }
+
+    @Test(arguments: [[AVAudioSession.Port.builtInSpeaker], [.bluetoothA2DP], []])
+    func settingOffIsAlwaysOff(_ outputs: [AVAudioSession.Port]) {
+        #expect(!WakeWordController.standbyUsesVoiceProcessing(outputs: outputs, setting: false))
+    }
+}
+
+/// A device coming or going only rebuilds standby (which interrupts the music) when it changes
+/// whether standby should use voice processing.
+struct StandbyRouteRebuildTests {
+    @Test func carConnectsWhileOnTheSpeaker() {
+        #expect(WakeWordController.standbyNeedsRebuild(outputs: [.bluetoothA2DP], setting: true, running: true))
+    }
+
+    @Test func carDisconnects() {
+        #expect(WakeWordController.standbyNeedsRebuild(outputs: [.builtInSpeaker], setting: true, running: false))
+    }
+
+    @Test func wiredHeadphonesOnTheSpeaker() {
+        #expect(!WakeWordController.standbyNeedsRebuild(outputs: [.headphones], setting: true, running: true))
+    }
+
+    @Test func secondBluetoothDeviceWhileOnA2DP() {
+        #expect(!WakeWordController.standbyNeedsRebuild(outputs: [.bluetoothA2DP], setting: true, running: false))
+    }
+
+    @Test(arguments: [[AVAudioSession.Port.builtInSpeaker], [.bluetoothA2DP], [.carAudio]])
+    func settingOffNeverRebuilds(_ outputs: [AVAudioSession.Port]) {
+        #expect(!WakeWordController.standbyNeedsRebuild(outputs: outputs, setting: false, running: false))
     }
 }

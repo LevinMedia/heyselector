@@ -423,6 +423,25 @@ final class WakeWordController {
     }
     private var prefersDucking: Bool { UserDefaults.standard.bool(forKey: Self.duckKey) }
 
+    /// Outputs the echo canceller can't pair with the built-in mic. On these, voice processing makes
+    /// iOS move everything (the music too) to the phone's speaker, so standby runs without it.
+    /// No AirPlay: standby's category doesn't allow it (no `.allowAirPlay`), so it never shows up
+    /// here, and standby pulls AirPlay playback back onto the phone regardless.
+    nonisolated private static let externalOutputs: Set<AVAudioSession.Port> =
+        [.bluetoothA2DP, .carAudio, .bluetoothLE]
+
+    /// Whether standby uses voice processing on this route: the setting, unless the audio is going
+    /// to a Bluetooth or car output.
+    nonisolated static func standbyUsesVoiceProcessing(outputs: [AVAudioSession.Port], setting: Bool) -> Bool {
+        setting && !outputs.contains(where: externalOutputs.contains)
+    }
+
+    /// Whether running standby (voice processing `running`) needs rebuilding for this route.
+    /// Rebuilding switches the category and interrupts the music, so only when the choice changes.
+    nonisolated static func standbyNeedsRebuild(outputs: [AVAudioSession.Port], setting: Bool, running: Bool) -> Bool {
+        standbyUsesVoiceProcessing(outputs: outputs, setting: setting) != running
+    }
+
     init(music: MusicService) {
         self.music = music
         listener.onWake = { [weak self] text in self?.heardWake(text) }
@@ -439,6 +458,50 @@ final class WakeWordController {
                 if began { self.interruptionBegan() } else { self.interruptedAt = nil; self.update() }
             }
         })
+        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
+                                            queue: .main) { [weak self] note in
+            let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
+                .flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+            MainActor.assumeIsolated {
+                // Only devices coming and going. Standby's own category switch reports
+                // `.categoryChange` and `.override`; reacting to those would loop.
+                guard let self, reason == .newDeviceAvailable || reason == .oldDeviceUnavailable else { return }
+                self.routeChanged(reason == .newDeviceAvailable ? "device connected" : "device disconnected")
+            }
+        })
+    }
+
+    @ObservationIgnored private var routeRebuild: Task<Void, Never>?
+    /// A device came or went during a wake turn, which has the engine: check the route once it ends.
+    @ObservationIgnored private var routeChangedDuringSession = false
+
+    /// A device connected or disconnected (say, the car's Bluetooth) while standing by: rebuild
+    /// standby if the new route needs a different voice-processing choice. Debounced, since a
+    /// connection can report several changes in a row, and checked once the route has settled.
+    private func routeChanged(_ reason: String) {
+        voiceLog("audio route changed: \(reason), out=\(Self.describeOutputs())")
+        routeRebuild?.cancel()
+        routeRebuild = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, let self, self.isListening, let audio = self.audio else { return }
+            guard self.session == nil else {
+                self.routeChangedDuringSession = true
+                return
+            }
+            let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
+            guard Self.standbyNeedsRebuild(outputs: outputs, setting: self.usesVoiceProcessing,
+                                           running: audio.voiceProcessing) else {
+                voiceLog("route change: standby keeps voice processing \(audio.voiceProcessing ? "on" : "off")")
+                return
+            }
+            self.stopStandby("route changed (\(reason))")
+            self.update()
+        }
+    }
+
+    private static func describeOutputs() -> String {
+        AVAudioSession.sharedInstance().currentRoute.outputs
+            .map { "\($0.portType.rawValue) \($0.portName)" }.joined(separator: ", ")
     }
 
     /// Asks for the microphone and speech recognition when the setting is turned on.
@@ -586,8 +649,12 @@ final class WakeWordController {
             try session.setCategory(.playAndRecord, mode: .default,
                                     options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
             try session.setActive(true)
+            // Voice processing would pull a Bluetooth or car route onto the phone's speaker.
+            let outputs = session.currentRoute.outputs.map(\.portType)
+            let voiceProcessing = Self.standbyUsesVoiceProcessing(outputs: outputs, setting: usesVoiceProcessing)
+            voiceLog("standby route: out=[\(Self.describeOutputs())], voice processing \(voiceProcessing ? "on" : "off")")
             let audio = VoiceAudio()
-            try audio.start(voiceProcessing: usesVoiceProcessing, otherAudioDucking: .min)
+            try audio.start(voiceProcessing: voiceProcessing, otherAudioDucking: .min)
             self.audio = audio
             attachListener(to: audio)
             isListening = true
@@ -607,6 +674,8 @@ final class WakeWordController {
     private func stopStandby(_ reason: String = "not wanted") {
         if isListening { voiceLog("standby stopping: \(reason)") }
         finishWakeDecision()
+        // The next standby reads the route when it starts.
+        routeChangedDuringSession = false
         beat = 0
         listener.stop()
         audio?.onSamples = nil
@@ -773,6 +842,11 @@ final class WakeWordController {
         session = nil
         guard let audio, isListening else { return update() }
         attachListener(to: audio)
+        // A device came or went during the turn: check the route now standby has the engine back.
+        if routeChangedDuringSession {
+            routeChangedDuringSession = false
+            routeChanged("during a wake turn")
+        }
         // Music may have stopped (or a tap session opened) while the turn ran; check once it's had time to resume.
         // Only ever extend it: a "stop" in this session has just set the longer voice-pause hold.
         resumeGrace = max(resumeGrace, Date().addingTimeInterval(3))
